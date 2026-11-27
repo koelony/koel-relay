@@ -1,0 +1,378 @@
+//! Authenticated, bounded request/result sessions over iroh.
+mod protocol;
+
+use std::{collections::HashSet, future::Future, net::SocketAddr, time::Duration};
+
+use iroh::{
+    Endpoint, RelayConfig, RelayMode, TransportAddr,
+    endpoint::{
+        Connection, ConnectionError, PortmapperConfig, QuicTransportConfig, RecvStream, SendStream,
+        presets,
+    },
+    protocol::{AcceptError, ProtocolHandler, Router},
+    tls::CaTlsConfig,
+};
+use thiserror::Error;
+use tokio::{sync::Semaphore, time::timeout};
+
+pub use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
+
+use protocol::{ALPN, Kind};
+
+pub const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
+const MAX_SESSIONS: usize = 8;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const HANDLER_TIMEOUT: Duration = Duration::from_secs(25);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const DENIED: u32 = 1;
+const BUSY: u32 = 2;
+const PROTOCOL_FAILED: u32 = 3;
+
+/// An endpoint uses one explicit transport policy for its lifetime.
+#[derive(Clone, Debug)]
+pub enum Transport {
+    /// Direct QUIC on the supplied IP and UDP port. Use a concrete address to advertise the node.
+    Lan { bind: SocketAddr },
+    /// Connect through the supplied HTTPS iroh relay. Direct IP transports are disabled.
+    RelayOnly { url: RelayUrl },
+}
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("relay URL must use HTTPS with a host and without credentials, query, or fragment")]
+    InvalidRelayUrl,
+    #[error("peer locator does not match the endpoint's transport policy")]
+    InvalidTarget,
+    #[error("the host has not paired with this client")]
+    Unauthorized,
+    #[error("the host is at its session limit")]
+    Busy,
+    #[error("unexpected protocol version, frame kind, or frame length")]
+    InvalidFrame,
+    #[error("request exceeds {MAX_PAYLOAD_BYTES} bytes")]
+    TooLarge,
+    #[error("host could not process the request")]
+    HandlerFailed,
+    #[error("session is closed")]
+    SessionClosed,
+    #[error("operation timed out")]
+    Timeout,
+    #[error("transport failed: {0:#}")]
+    Transport(#[source] anyhow::Error),
+}
+
+/// Return this from an inference adapter to send a generic failure without internal details.
+#[derive(Debug, Clone, Copy, Error)]
+#[error("inference handler failed")]
+pub struct HandlerError;
+
+fn transport_error(error: impl Into<anyhow::Error>) -> Error {
+    Error::Transport(error.into())
+}
+
+fn check_relay_url(url: &RelayUrl) -> Result<(), Error> {
+    if url.scheme() != "https"
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(Error::InvalidRelayUrl);
+    }
+    Ok(())
+}
+
+/// Reusable endpoint with a caller-supplied, persistent device key.
+pub struct Node {
+    endpoint: Endpoint,
+    transport: Transport,
+}
+
+impl Node {
+    pub async fn bind(secret: SecretKey, transport: Transport) -> Result<Self, Error> {
+        Self::bind_with_tls(secret, transport, CaTlsConfig::default()).await
+    }
+
+    async fn bind_with_tls(
+        secret: SecretKey,
+        transport: Transport,
+        ca: CaTlsConfig,
+    ) -> Result<Self, Error> {
+        let quic = QuicTransportConfig::builder()
+            .max_concurrent_bidi_streams(1u32.into())
+            .max_concurrent_uni_streams(0u32.into())
+            .build();
+        let builder = Endpoint::builder(presets::Minimal)
+            .secret_key(secret)
+            .transport_config(quic)
+            .clear_address_lookup()
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports();
+
+        let builder = match &transport {
+            Transport::Lan { bind } => builder
+                .relay_mode(RelayMode::Disabled)
+                .bind_addr(*bind)
+                .map_err(transport_error)?,
+            Transport::RelayOnly { url } => {
+                check_relay_url(url)?;
+                let relay = RelayConfig::new(url.clone(), None);
+                builder
+                    .ca_tls_config(ca)
+                    .relay_mode(RelayMode::Custom(relay.into()))
+            }
+        };
+
+        let endpoint = builder.bind().await.map_err(transport_error)?;
+        if matches!(transport, Transport::RelayOnly { .. })
+            && timeout(CONNECT_TIMEOUT, endpoint.online()).await.is_err()
+        {
+            endpoint.close().await;
+            return Err(Error::Timeout);
+        }
+        Ok(Self {
+            endpoint,
+            transport,
+        })
+    }
+
+    /// Public identity and the direct bound socket or explicitly configured relay locator.
+    pub fn addr(&self) -> EndpointAddr {
+        let addresses = match &self.transport {
+            Transport::Lan { .. } => self
+                .endpoint
+                .bound_sockets()
+                .into_iter()
+                .map(TransportAddr::Ip)
+                .collect(),
+            Transport::RelayOnly { url } => vec![TransportAddr::Relay(url.clone())],
+        };
+        EndpointAddr::from_parts(self.endpoint.id(), addresses)
+    }
+
+    /// Consume the endpoint and start serving the device IDs explicitly approved by the owner.
+    pub fn serve<H, F>(self, paired_clients: HashSet<EndpointId>, handler: H) -> Host
+    where
+        H: Fn(EndpointId, Vec<u8>) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<Vec<u8>, HandlerError>> + Send,
+    {
+        let addr = self.addr();
+        let policy = HostPolicy {
+            paired_clients,
+            sessions: Semaphore::new(MAX_SESSIONS),
+            handler,
+        };
+        let router = Router::builder(self.endpoint).accept(ALPN, policy).spawn();
+        Host { addr, router }
+    }
+
+    /// Authenticate the pinned host and wait for its app-level admission before returning.
+    pub async fn connect(&self, peer: EndpointAddr) -> Result<Session, Error> {
+        if peer.addrs.len() != 1
+            || !peer.addrs.iter().all(|addr| match (&self.transport, addr) {
+                (Transport::Lan { .. }, TransportAddr::Ip(addr)) => {
+                    !addr.ip().is_unspecified() && !addr.ip().is_multicast() && addr.port() != 0
+                }
+                (Transport::RelayOnly { url }, TransportAddr::Relay(peer_url)) => url == peer_url,
+                _ => false,
+            })
+        {
+            return Err(Error::InvalidTarget);
+        }
+
+        timeout(CONNECT_TIMEOUT, self.connect_inner(peer))
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+
+    async fn connect_inner(&self, peer: EndpointAddr) -> Result<Session, Error> {
+        let conn = self
+            .endpoint
+            .connect(peer, ALPN)
+            .await
+            .map_err(transport_error)?;
+        match admit(&conn).await {
+            Ok((send, recv)) => Ok(Session {
+                io: Some(SessionIo { conn, send, recv }),
+            }),
+            Err(error) => {
+                let error = match conn.close_reason() {
+                    Some(ConnectionError::ApplicationClosed(close))
+                        if close.error_code == DENIED.into() =>
+                    {
+                        Error::Unauthorized
+                    }
+                    Some(ConnectionError::ApplicationClosed(close))
+                        if close.error_code == BUSY.into() =>
+                    {
+                        Error::Busy
+                    }
+                    _ => error,
+                };
+                conn.close(PROTOCOL_FAILED.into(), b"admission failed");
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn close(self) {
+        self.endpoint.close().await;
+    }
+}
+
+async fn admit(conn: &Connection) -> Result<(SendStream, RecvStream), Error> {
+    let (mut send, mut recv) = conn.open_bi().await.map_err(transport_error)?;
+    protocol::write(&mut send, Kind::Hello, &[]).await?;
+    protocol::read(&mut recv, &[Kind::Ready]).await?;
+    Ok((send, recv))
+}
+
+pub struct Host {
+    addr: EndpointAddr,
+    router: Router,
+}
+
+impl Host {
+    pub fn addr(&self) -> &EndpointAddr {
+        &self.addr
+    }
+
+    /// Close active sessions and stop accepting new connections.
+    pub async fn shutdown(self) -> Result<(), Error> {
+        self.router.shutdown().await.map_err(transport_error)
+    }
+}
+
+struct HostPolicy<H> {
+    paired_clients: HashSet<EndpointId>,
+    sessions: Semaphore,
+    handler: H,
+}
+
+impl<H> std::fmt::Debug for HostPolicy<H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostPolicy").finish_non_exhaustive()
+    }
+}
+
+impl<H, F> ProtocolHandler for HostPolicy<H>
+where
+    H: Fn(EndpointId, Vec<u8>) -> F + Send + Sync + 'static,
+    F: Future<Output = Result<Vec<u8>, HandlerError>> + Send,
+{
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        if !self.paired_clients.contains(&conn.remote_id()) {
+            conn.close(DENIED.into(), b"unpaired client");
+            return Ok(());
+        }
+        let Ok(_permit) = self.sessions.try_acquire() else {
+            conn.close(BUSY.into(), b"host busy");
+            return Ok(());
+        };
+
+        tokio::select! {
+            _ = conn.closed() => {}
+            result = self.serve_session(&conn) => {
+                if result.is_err() {
+                    conn.close(PROTOCOL_FAILED.into(), b"session ended");
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl<H, F> HostPolicy<H>
+where
+    H: Fn(EndpointId, Vec<u8>) -> F,
+    F: Future<Output = Result<Vec<u8>, HandlerError>>,
+{
+    async fn serve_session(&self, conn: &Connection) -> Result<(), Error> {
+        let (mut send, mut recv) = timeout(CONNECT_TIMEOUT, async {
+            let (mut send, mut recv) = conn.accept_bi().await.map_err(transport_error)?;
+            protocol::read(&mut recv, &[Kind::Hello]).await?;
+            protocol::write(&mut send, Kind::Ready, &[]).await?;
+            Ok::<_, Error>((send, recv))
+        })
+        .await
+        .map_err(|_| Error::Timeout)??;
+        loop {
+            let (_, input) = timeout(IDLE_TIMEOUT, protocol::read(&mut recv, &[Kind::Request]))
+                .await
+                .map_err(|_| Error::Timeout)??;
+            let result = timeout(HANDLER_TIMEOUT, (self.handler)(conn.remote_id(), input)).await;
+            let (kind, data) = match result {
+                Ok(Ok(data)) if data.len() <= MAX_PAYLOAD_BYTES => (Kind::Result, data),
+                _ => (Kind::HandlerFailed, Vec::new()),
+            };
+            timeout(REQUEST_TIMEOUT, protocol::write(&mut send, kind, &data))
+                .await
+                .map_err(|_| Error::Timeout)??;
+        }
+    }
+}
+
+/// The path currently selected by iroh for this session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Path {
+    Direct,
+    Relay,
+}
+
+/// An admitted, ordered request/result stream to a pinned host.
+pub struct Session {
+    io: Option<SessionIo>,
+}
+
+struct SessionIo {
+    conn: Connection,
+    send: SendStream,
+    recv: RecvStream,
+}
+
+impl Drop for SessionIo {
+    fn drop(&mut self) {
+        self.conn.close(0u32.into(), b"session closed");
+    }
+}
+
+impl Session {
+    pub fn selected_path(&self) -> Option<Path> {
+        let paths = self.io.as_ref()?.conn.paths();
+        let path = paths.iter().find(|path| path.is_selected())?;
+        if path.is_ip() {
+            Some(Path::Direct)
+        } else if path.is_relay() {
+            Some(Path::Relay)
+        } else {
+            None
+        }
+    }
+
+    /// Submit one bounded payload. A timeout, transport failure, or cancellation closes the
+    /// session because the outcome of the in-flight request may be unknown.
+    pub async fn request(&mut self, payload: &[u8]) -> Result<Vec<u8>, Error> {
+        if payload.len() > MAX_PAYLOAD_BYTES {
+            return Err(Error::TooLarge);
+        }
+        let mut io = self.io.take().ok_or(Error::SessionClosed)?;
+        let (kind, result) = timeout(REQUEST_TIMEOUT, async {
+            protocol::write(&mut io.send, Kind::Request, payload).await?;
+            protocol::read(&mut io.recv, &[Kind::Result, Kind::HandlerFailed]).await
+        })
+        .await
+        .map_err(|_| Error::Timeout)??;
+        self.io = Some(io);
+        if kind == Kind::Result as u8 {
+            Ok(result)
+        } else {
+            Err(Error::HandlerFailed)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
