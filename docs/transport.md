@@ -1,0 +1,75 @@
+# Transport and pairing
+
+KoelRelay moves opaque request and result bytes between authenticated devices.
+The host application supplies the handler, such as a local speech model adapter.
+An iroh relay forwards encrypted traffic and can observe endpoint metadata,
+connection timing and traffic sizes.
+
+| Policy | Configuration | Behavior |
+| --- | --- | --- |
+| Direct LAN | `Transport::Lan { bind }` with a concrete UDP bind address and a known peer IP and port | Direct QUIC. Relay transport, external address lookup and port mapping are disabled. |
+| Explicit relay only | `Transport::RelayOnly { url }` on both sides | Only the configured HTTPS iroh relay is used. Direct IP sockets and QUIC address discovery are disabled. |
+
+## Approve the peers
+
+1. Generate a `SecretKey` once per device, persist it in protected storage and
+   exchange only the public Endpoint IDs over an authenticated channel. Store
+   the verified Host ID on the client. Treat a socket address or relay URL as
+   a locator.
+2. Put every approved client ID in the host allowlist passed to
+   `Node::serve(approved_ids, handler)`. The host takes a snapshot at startup.
+   To add or revoke a client, call `Host::shutdown()` and restart with the same
+   key and the updated allowlist. All existing sessions are closed on shutdown.
+3. For relay mode, choose an approved iroh relay that accepts both endpoint
+   IDs and use the same HTTPS URL on both peers. HTTPS authenticates the relay
+   hostname against embedded WebPKI roots. Endpoint-authenticated QUIC inside
+   the relay proves the host pin and the client identity. The host still
+   performs its own allowlist check before accepting a request.
+4. Build an `EndpointAddr` using the verified Host ID and the relevant
+   `with_ip_addr(addr)` or `with_relay_url(url)` method. Await
+   `Node::connect(addr)` before sending content. Send a request through
+   `Session::request(&bytes)`. `Session::selected_path()` can report the
+   observed path for a test.
+
+Use stable identities and the same application approval when changing transport
+policies. The preview uses manual approval and explicit locators. QR enrollment,
+discovery and automatic handover between policies are future work.
+
+## Version 1 wire format
+
+The full QUIC handshake completes before application admission. The host
+checks the authenticated client ID, reads an empty `Hello`, and sends an empty
+`Ready`. The client waits for `Ready` before its first request.
+
+| Field | Encoding |
+| --- | --- |
+| Version | 1 byte, value `1` |
+| Kind | 1 byte, `Hello (1)`, `Ready (2)`, `Request (3)`, `Result (4)`, `HandlerFailed (5)` |
+| Length | 4 bytes, big-endian |
+| Payload | Request or result bytes, at most 1 MiB each. Other kinds have length zero. |
+
+The decoder checks kind, version and size before allocating the body. One
+bidirectional stream carries ordered request/result pairs. The client submits
+one request at a time, with no automatic retry or resume. The host allows up
+to eight active sessions, gives handlers 25 seconds and idle streams 60 seconds.
+The client allows 10 seconds for connection and admission and 30 seconds for
+a request. If a request times out or is cancelled, the result may be unknown.
+Open a new session and let the caller decide whether to submit again.
+
+## Migration from the POC package name
+
+The original POC revision `bca0cce1b6264c69a7c012924eeb16b15f36bf05` uses Git
+package `koel-connect` and Rust import `koel_connect`. Keep those names for
+consumers that still pin that revision.
+
+On a preview revision, use the `koel-relay` Git package and `koel_relay` import.
+Update the Git pin, dependency name, imports and consumer lockfile together.
+
+```toml
+koel-relay = { git = "https://github.com/koelony/koel-relay.git", rev = "REPLACE_WITH_REVIEWED_COMMIT_SHA", default-features = false }
+```
+
+`koel-connect/1` remains the QUIC ALPN deliberately so old POC peers can
+negotiate the same wire protocol with the renamed preview. Package names
+are resolved by Cargo independently of the ALPN. Device keys, the frame
+format and the pairing policy carry across the rename.

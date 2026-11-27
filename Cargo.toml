@@ -1,9 +1,16 @@
 [package]
-name = "koel-connect"
+name = "koel-relay"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
 publish = false
+license = "MIT"
+description = "Authenticated, bounded request sessions over direct QUIC or an iroh relay"
+repository = "https://github.com/koelony/koel-relay"
+
+[[example]]
+name = "desktop_host"
+required-features = ["cli"]
 
 [[bin]]
 name = "koel-relay"

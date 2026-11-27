@@ -2,6 +2,7 @@ use iroh::endpoint::{RecvStream, SendStream};
 
 use crate::{Error, MAX_PAYLOAD_BYTES, transport_error};
 
+// Preserve wire compatibility with the initial proof of concept.
 pub(crate) const ALPN: &[u8] = b"koel-connect/1";
 const VERSION: u8 = 1;
 const HEADER_BYTES: usize = 6;
