@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use koel_connect::{EndpointAddr, EndpointId, Node, RelayUrl, SecretKey, Transport};
+use koel_relay::{EndpointAddr, EndpointId, Node, RelayUrl, SecretKey, Transport};
 
 #[derive(Parser)]
 #[command(about = "Run a synthetic KoelRelay request between explicitly paired devices")]
@@ -118,7 +118,7 @@ async fn main() -> Result<()> {
                 let mut session = node.connect(target).await?;
                 let payload = session.request(message.as_bytes()).await?;
                 eprintln!("path={:?}", session.selected_path());
-                Ok::<_, koel_connect::Error>(payload)
+                Ok::<_, koel_relay::Error>(payload)
             }
             .await;
             node.close().await;

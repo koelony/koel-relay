@@ -1,52 +1,82 @@
 # KoelRelay
 
-KoelRelay is a Rust proof of concept for a client sending a bounded job to a paired host. The `koel-connect` crate uses iroh 1.5.0 for authenticated QUIC, with explicit direct LAN and relay-only transport policies. The included `koel-relay` binary echoes synthetic payloads to exercise the same session and handler interface on both routes.
+KoelRelay is a **developer preview** for sending bounded requests between paired
+devices. The Rust library uses iroh 1.5.0 for authenticated QUIC over a direct
+LAN socket or an explicitly configured HTTPS relay. Applications supply the job
+handler and decide which devices to trust. The CLI uses a synthetic echo handler.
 
-## Run the LAN smoke
+## Install and try it
 
-Build with `cargo build --locked`. The checkout pins Rust 1.98.1. Use synthetic text for the smoke. On one machine, create two identities in a private temporary directory:
+Build from a checkout with [rustup](https://rustup.rs/) and the platform C
+toolchain. The checkout pins Rust 1.98.1. Windows requires the MSVC C++ build
+tools. On macOS, install the Xcode command line tools.
+
+```sh
+cargo build --locked
+# Optional, for a koel-relay executable on PATH
+cargo install --locked --path .
+```
+
+Generate two independent identities. These commands use a POSIX shell and run
+both peers on one machine. For PowerShell, see the [Windows guide](docs/integration/windows.md).
 
 ```sh
 bin="$PWD/target/debug/koel-relay"
 scratch="$(mktemp -d)"
 host_id="$("$bin" id "$scratch/host.key")"
 client_id="$("$bin" id "$scratch/client.key")"
-printf 'keys=%s\nhost=%s\nclient=%s\n' "$scratch" "$host_id" "$client_id"
+printf 'Host ID: %s\nClient key file: %s\n' "$host_id" "$scratch/client.key"
 
 "$bin" serve --identity "$scratch/host.key" \
   --allow "$client_id" --bind 127.0.0.1:40123
 ```
 
-In another terminal, use the client key path and verified host ID from the first terminal:
+In a second terminal in the checkout, set the two values printed above.
 
 ```sh
-target/debug/koel-relay request --identity /path/to/client.key \
-  --host 'PASTE_VERIFIED_HOST_ID' --bind 127.0.0.1:0 --addr 127.0.0.1:40123 \
+host_id='PASTE_VERIFIED_HOST_ID'
+client_key='/path/to/client.key'
+target/debug/koel-relay request --identity "$client_key" \
+  --host "$host_id" --bind 127.0.0.1:0 --addr 127.0.0.1:40123 \
   --message 'synthetic speech'
 ```
 
-Replace `PASTE_VERIFIED_HOST_ID` with the actual ID. The result is `synthetic speech` and diagnostics show `path=Some(Direct)`. Ctrl-C shuts the host down. For two LAN machines, generate each key on its own device, compare public endpoint IDs in person or over an authenticated channel, and use each device's local IP for its bind address. The client takes the host's printed `addr`. Keep each key file private and reuse it across runs. On Unix the CLI creates owner-only files. Product integrations should store the key in the platform's protected storage.
+Expect `synthetic speech` and `path=Some(Direct)`. Stop the host with Ctrl-C.
+For separate LAN devices, generate the key for each device locally. Confirm
+the public IDs out of band, bind each peer to its own LAN IP and give the
+client the socket address printed by the host. Keep each key file private and
+reuse it on that device.
 
-You can opt both peers into relay-only mode by replacing `--bind` and `--addr` with `--relay https://YOUR-RELAY/`. Both peers must use the same explicitly configured iroh relay with a valid public-CA TLS certificate. Use an approved relay that admits both device IDs. The host ID and allowlist are the same as on LAN. The endpoint uses neither direct IP sockets nor QUIC address discovery in relay-only mode. The LAN endpoint clears relay, external address lookup and port mapping. It uses the exact socket address supplied by the caller.
+## Use a relay or embed the library
 
-## Pairing and wire contract
+Both peers can opt in with `--relay https://relay.example.org/` in place of
+`--bind` and `--addr`. Use an approved iroh relay with a certificate trusted by
+the bundled WebPKI roots. The relay and the application host have separate
+admission checks. [Transport, pairing and wire compatibility](docs/transport.md)
 
-The caller pairs devices by pinning the host's verified iroh Endpoint ID and putting each approved client ID into the host's allowlist. iroh proves possession of both device keys through QUIC/TLS. The host checks the authenticated client ID before accepting the application stream. After the full handshake, the client sends a payload-free `Hello` and waits for a payload-free `Ready` before sending its first job. The endpoint ALPN is `koel-connect/1`.
+Use the Git package `koel-relay` with `default-features = false` and a full release
+commit SHA. Import it as `koel_relay` in Rust. Choose a guide for your target.
 
-Each frame has a one-byte version (`1`), one-byte kind, four-byte big-endian payload length, and the payload. The kinds are `Hello (1)`, `Ready (2)`, `Request (3)`, `Result (4)`, and `HandlerFailed (5)`. Only request and result frames carry data, capped at 1 MiB each. The decoder checks kind, version and size before allocating a body. The payload is opaque to the transport. The client sends one request at a time on a single ordered bidirectional stream and associates each reply with that request. A failure frame carries no internal error details.
+- [macOS and an embedded local ASR model](docs/integration/macos.md)
+- [Windows and an external llama.cpp model server](docs/integration/windows.md)
+- [Android Kotlin and Rust/JNI](docs/integration/android.md)
 
-The host takes an allowlist snapshot at startup. To change it, shut down the host and restart it with the updated list and the same key. It admits up to eight active sessions, applies a 25-second async handler timeout, and expires idle app streams after 60 seconds without a request. Clients have 10 seconds for dial plus admission and 30 seconds for a job exchange. A failed or cancelled exchange can leave the job outcome unknown. Open a new session for subsequent work and let the caller decide whether to submit again. The slice has no streaming audio, resume, deduplication, QR enrollment or discovery. A relay can observe connection metadata and traffic size/timing. Request and result data travel inside endpoint-authenticated QUIC.
+The planned [KoelRelay docs site](https://koelony.com/relay/docs/) is pending
+publication. The guides above are available directly in this repository.
 
-## Use from Munia's Rust backend
+## What has been verified
 
-Use the `koel-connect` package with `default-features = false` to skip the CLI. Load the same `SecretKey` from protected storage on each start. Then:
+- The automated smoke tests cover direct and forced HTTPS relay routing with
+  the same identities, admission, request/result bounds and malformed headers.
+- A prior developer test used a private relay for Android and Windows clients
+  submitting prerecorded WAVs to a Mac running real local Whisper inference.
+  The Android app displayed the expected transcript using the Rust relay path.
+  The Windows client also confirmed unauthorized Host admission was blocked.
+- A physical Android microphone-to-transcript run, off-home cellular routing,
+  two-device offline LAN, and a Windows-hosted external model over relay remain
+  field tests. KoelRelay is intended for development use with synthetic data.
 
-1. Call `Node::bind(key, Transport::Lan { bind })` on the app's Tokio runtime. Bind to a concrete LAN address when advertising a host.
-2. Call `node.serve(approved_ids, handler)`, retain the returned `Host` in managed app state, and use `host.addr()` when exchanging a locator. Await `Host::shutdown()` when disabling or reconfiguring the host.
-3. Supply an async handler of the form `Fn(EndpointId, Vec<u8>) -> Future<Output = Result<Vec<u8>, HandlerError>>`. Validate an agreed audio envelope before handing it off to the existing local ASR worker. Bound work in the ASR adapter, keep blocking inference off the Tokio worker, and make cancellation cooperative.
-4. The client builds an `EndpointAddr` from a pinned host ID and its locator, calls `Node::connect(addr)`, then reuses the returned `Session` through `session.request(&bytes)`. Treat `Unauthorized`, `Busy`, `Timeout` and handler failures as distinct outcomes. For an explicit relay-only trial, each side can rebind with `Transport::RelayOnly { url }` and keep the same keys and membership.
-
-## Verification and field gates
+## Development
 
 ```sh
 cargo fmt --all -- --check
@@ -55,6 +85,7 @@ cargo test --locked --all-targets
 cargo check --locked --no-default-features --lib
 ```
 
-The `same_identity_direct_then_forced_relay` test uses the same keys and authorization on both paths. It verifies echoed results and selected paths, including the absence of endpoint UDP sockets in relay mode. It runs an allowlisted HTTPS relay fixture bound to loopback with an ephemeral certificate trusted by the test peers. The fixture enables neither QAD nor metrics. The tests also check unknown client denial, wrong LAN host pin, sequential reuse, frame limits and malformed headers.
-
-The next LAN gate is two physical devices on the same Wi-Fi with the uplink disconnected. Confirm both can connect with a verified pin, then capture traffic to check for local QUIC and zero external lookup, relay or port-mapper traffic. The next remote gate is a residential host and a device on 5G, using an approved HTTPS relay. Record the selected path and timings, check that disabling relay stops remote access and test a network switch and an offline host. The loopback fixture establishes relay compatibility. Field behavior, mobile lifecycles, real ASR and production relay operations are outside this proof.
+[MIT License](LICENSE). KoelRelay uses [iroh](https://github.com/n0-computer/iroh/tree/v1.5.0)
+by Number 0, licensed under MIT or Apache-2.0. Dependencies retain their own
+licenses. For feedback, use [GitHub Issues](https://github.com/koelony/koel-relay/issues).
+See [Security](SECURITY.md) for private vulnerability reports.
