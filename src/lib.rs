@@ -33,9 +33,12 @@ use protocol::{ALPN, Kind};
 pub const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 const MAX_SESSIONS: usize = 8;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const HANDLER_TIMEOUT: Duration = Duration::from_secs(25);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Upload and wait for a result on an admitted session.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(240);
+/// Allows two serialized speech jobs plus host overhead.
+pub const HANDLER_TIMEOUT: Duration = Duration::from_secs(210);
+const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const DENIED: u32 = 1;
 const BUSY: u32 = 2;
 const PROTOCOL_FAILED: u32 = 3;
@@ -367,9 +370,12 @@ where
                 Ok(Ok(data)) if data.len() <= MAX_PAYLOAD_BYTES => (Kind::Result, data),
                 _ => (Kind::HandlerFailed, Vec::new()),
             };
-            timeout(REQUEST_TIMEOUT, protocol::write(&mut send, kind, &data))
-                .await
-                .map_err(|_| Error::Timeout)??;
+            timeout(
+                RESPONSE_WRITE_TIMEOUT,
+                protocol::write(&mut send, kind, &data),
+            )
+            .await
+            .map_err(|_| Error::Timeout)??;
         }
     }
 }
