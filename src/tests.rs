@@ -68,9 +68,22 @@ async fn exercise(
     ca: CaTlsConfig,
     expected_path: Path,
 ) -> anyhow::Result<()> {
-    let host_node = Node::bind_with_tls(host_key.clone(), transport.clone(), ca.clone()).await?;
-    let client = Node::bind_with_tls(client_key.clone(), transport.clone(), ca.clone()).await?;
-    let unpaired = Node::bind_with_tls(unpaired_key.clone(), transport, ca).await?;
+    let host_node = Node::bind_with_tls(
+        host_key.clone(),
+        transport.clone(),
+        ca.clone(),
+        NodeOptions::default(),
+    )
+    .await?;
+    let client = Node::bind_with_tls(
+        client_key.clone(),
+        transport.clone(),
+        ca.clone(),
+        NodeOptions::default(),
+    )
+    .await?;
+    let unpaired =
+        Node::bind_with_tls(unpaired_key.clone(), transport, ca, NodeOptions::default()).await?;
 
     assert!(host_node.endpoint.address_lookup()?.is_empty());
     assert!(client.endpoint.address_lookup()?.is_empty());
@@ -150,6 +163,28 @@ async fn exercise(
 
     drop(session);
     unpaired.close().await;
+    client.close().await;
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_requests_complete_without_segmentation_offload() -> anyhow::Result<()> {
+    let client_key = SecretKey::generate();
+    let options = NodeOptions {
+        segmentation_offload: false,
+    };
+    let client = Node::bind_with_options(client_key.clone(), loopback_lan(), options).await?;
+    let host = Node::bind_with_options(SecretKey::generate(), loopback_lan(), options)
+        .await?
+        .serve(
+            HashSet::from([client_key.public()]),
+            |_, payload| async move { Ok(payload.len().to_string().into_bytes()) },
+        );
+    let mut session = client.connect(host.addr().clone()).await?;
+    let payload = vec![0x5a; 960_044];
+    assert_eq!(session.request(&payload).await?, b"960044");
+    drop(session);
     client.close().await;
     host.shutdown().await?;
     Ok(())

@@ -98,6 +98,23 @@ fn check_relay_url(url: &RelayUrl) -> Result<(), Error> {
     Ok(())
 }
 
+/// Transport tuning for a [`Node`]. The default matches [`Node::bind`].
+#[derive(Clone, Copy, Debug)]
+pub struct NodeOptions {
+    /// Batch outgoing UDP datagrams with generic segmentation offload (GSO) where the OS supports
+    /// it. Some virtualised paths, such as the Android emulator's network, lose GSO batches, so a
+    /// request larger than one packet never arrives. Turning it off sends one datagram per packet.
+    pub segmentation_offload: bool,
+}
+
+impl Default for NodeOptions {
+    fn default() -> Self {
+        Self {
+            segmentation_offload: true,
+        }
+    }
+}
+
 /// Reusable endpoint with a caller-supplied, persistent device key.
 pub struct Node {
     endpoint: Endpoint,
@@ -106,17 +123,28 @@ pub struct Node {
 
 impl Node {
     pub async fn bind(secret: SecretKey, transport: Transport) -> Result<Self, Error> {
-        Self::bind_with_tls(secret, transport, CaTlsConfig::default()).await
+        Self::bind_with_options(secret, transport, NodeOptions::default()).await
+    }
+
+    /// [`Node::bind`] with explicit [`NodeOptions`].
+    pub async fn bind_with_options(
+        secret: SecretKey,
+        transport: Transport,
+        options: NodeOptions,
+    ) -> Result<Self, Error> {
+        Self::bind_with_tls(secret, transport, CaTlsConfig::default(), options).await
     }
 
     async fn bind_with_tls(
         secret: SecretKey,
         transport: Transport,
         ca: CaTlsConfig,
+        options: NodeOptions,
     ) -> Result<Self, Error> {
         let quic = QuicTransportConfig::builder()
             .max_concurrent_bidi_streams(1u32.into())
             .max_concurrent_uni_streams(0u32.into())
+            .enable_segmentation_offload(options.segmentation_offload)
             .build();
         let builder = Endpoint::builder(presets::Minimal)
             .secret_key(secret)
