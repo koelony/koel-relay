@@ -18,6 +18,7 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [features]
+dev-relay-ca = []
 default = ["cli"]
 cli = ["dep:clap", "dep:tempfile", "tokio/rt-multi-thread", "tokio/signal"]
 

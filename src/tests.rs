@@ -37,7 +37,21 @@ async fn same_identity_direct_then_forced_relay() -> anyhow::Result<()> {
     let mut config = ServerConfig::default();
     config.relay = Some(relay);
     let fixture = Server::spawn(config).await?;
-    let url = format!("https://{}", fixture.https_addr().unwrap()).parse()?;
+    let url: RelayUrl = format!("https://{}", fixture.https_addr().unwrap()).parse()?;
+    #[cfg(all(feature = "dev-relay-ca", debug_assertions))]
+    {
+        let node = Node::bind_dev_relay_with_options(
+            client.clone(),
+            url.clone(),
+            certs[0].as_ref().to_vec(),
+            NodeOptions {
+                segmentation_offload: false,
+            },
+        )
+        .await?;
+        assert!(node.endpoint.bound_sockets().is_empty());
+        node.endpoint.close().await;
+    }
     exercise(
         keys,
         Transport::RelayOnly { url },
@@ -216,4 +230,12 @@ async fn rejects_bad_wire_headers_before_dispatch() -> anyhow::Result<()> {
     client.close().await;
     host.shutdown().await?;
     Ok(())
+}
+
+#[cfg(all(feature = "dev-relay-ca", debug_assertions))]
+#[tokio::test]
+async fn dev_ca_requires_https() {
+    let url = "http://127.0.0.1:3340/".parse().unwrap();
+    let result = Node::bind_dev_relay(SecretKey::generate(), url, vec![]).await;
+    assert!(matches!(result, Err(Error::InvalidRelayUrl)));
 }

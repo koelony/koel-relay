@@ -135,6 +135,33 @@ impl Node {
         Self::bind_with_tls(secret, transport, CaTlsConfig::default(), options).await
     }
 
+    /// Bind a relay-only endpoint trusting the supplied DER-encoded development CA.
+    #[cfg(all(feature = "dev-relay-ca", debug_assertions))]
+    pub async fn bind_dev_relay(
+        secret: SecretKey,
+        url: RelayUrl,
+        ca_der: Vec<u8>,
+    ) -> Result<Self, Error> {
+        Self::bind_dev_relay_with_options(secret, url, ca_der, NodeOptions::default()).await
+    }
+
+    /// Bind a development relay with explicit per-node transport options.
+    #[cfg(all(feature = "dev-relay-ca", debug_assertions))]
+    pub async fn bind_dev_relay_with_options(
+        secret: SecretKey,
+        url: RelayUrl,
+        ca_der: Vec<u8>,
+        options: NodeOptions,
+    ) -> Result<Self, Error> {
+        Self::bind_with_tls(
+            secret,
+            Transport::RelayOnly { url },
+            CaTlsConfig::custom_roots([ca_der.into()]),
+            options,
+        )
+        .await
+    }
+
     async fn bind_with_tls(
         secret: SecretKey,
         transport: Transport,
