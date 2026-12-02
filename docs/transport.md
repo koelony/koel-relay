@@ -87,3 +87,11 @@ koel-relay = { git = "https://github.com/koelony/koel-relay.git", rev = "REPLACE
 negotiate the same wire protocol with the renamed preview. Package names
 are resolved by Cargo independently of the ALPN. Device keys, the frame
 format and the pairing policy carry across the rename.
+
+### Local relay CA
+
+In a debug build enable the Cargo feature `dev-relay-ca` and call
+`Node::bind_dev_relay(secret, url, ca_der)` with the DER bytes of your local
+CA. Convert a PEM CA with `openssl x509 -in ca.pem -outform DER -out ca.der`.
+The relay certificate must cover the host or IP in the HTTPS URL. Trust applies
+only to that node. Builds without debug assertions omit this API.
