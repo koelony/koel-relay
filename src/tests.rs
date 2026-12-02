@@ -182,3 +182,11 @@ async fn rejects_bad_wire_headers_before_dispatch() -> anyhow::Result<()> {
     host.shutdown().await?;
     Ok(())
 }
+
+#[cfg(all(feature = "dev-relay-ca", debug_assertions))]
+#[tokio::test]
+async fn dev_ca_requires_https() {
+    let url = "http://127.0.0.1:3340/".parse().unwrap();
+    let result = Node::bind_dev_relay(SecretKey::generate(), url, vec![]).await;
+    assert!(matches!(result, Err(Error::InvalidRelayUrl)));
+}
