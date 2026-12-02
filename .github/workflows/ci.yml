@@ -27,8 +27,8 @@ jobs:
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Lint
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Build and test
-        run: cargo test --locked --all-targets
+        run: cargo test --locked --all-targets --all-features
       - name: Library without CLI
         run: cargo check --locked --no-default-features --lib
