@@ -55,7 +55,8 @@ the bundled WebPKI roots. The relay and the application host have separate
 admission checks. [Transport, pairing and wire compatibility](docs/transport.md)
 
 Use the Git package `koel-relay` with `default-features = false` and a full release
-commit SHA. Import it as `koel_relay` in Rust. Choose a guide for your target.
+commit SHA. Import it as `koel_relay` in Rust. For virtual LAN interfaces that drop batched UDP datagrams, see the
+`Node::bind_with_options` example in the transport guide. Choose a guide for your target.
 
 - [macOS and an embedded local ASR model](docs/integration/macos.md)
 - [Windows and an external llama.cpp model server](docs/integration/windows.md)

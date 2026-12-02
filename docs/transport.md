@@ -10,6 +10,22 @@ connection timing and traffic sizes.
 | Direct LAN | `Transport::Lan { bind }` with a concrete UDP bind address and a known peer IP and port | Direct QUIC. Relay transport, external address lookup and port mapping are disabled. |
 | Explicit relay only | `Transport::RelayOnly { url }` on both sides | Only the configured HTTPS iroh relay is used. Direct IP sockets and QUIC address discovery are disabled. |
 
+## UDP segmentation offload
+
+`Node::bind` enables UDP segmentation offload (GSO) where supported. On a
+virtual LAN interface that drops batched outgoing datagrams, small requests
+can succeed while larger uploads time out. Disable batching on the sending
+endpoint when binding it, for example on the Android emulator:
+
+```rust
+use koel_relay::{Node, NodeOptions};
+
+let options = NodeOptions { segmentation_offload: false };
+let node = Node::bind_with_options(secret, transport, options).await?;
+```
+
+This is a local socket setting. Peers can choose it independently.
+
 ## Approve the peers
 
 1. Generate a `SecretKey` once per device, persist it in protected storage and
@@ -92,6 +108,8 @@ format and the pairing policy carry across the rename.
 
 In a debug build enable the Cargo feature `dev-relay-ca` and call
 `Node::bind_dev_relay(secret, url, ca_der)` with the DER bytes of your local
-CA. Convert a PEM CA with `openssl x509 -in ca.pem -outform DER -out ca.der`.
+CA. To tune the transport, pass the same arguments and a `NodeOptions` value
+to `Node::bind_dev_relay_with_options`. The three-argument helper uses the
+default node options. Convert a PEM CA with `openssl x509 -in ca.pem -outform DER -out ca.der`.
 The relay certificate must cover the host or IP in the HTTPS URL. Trust applies
 only to that node. Builds without debug assertions omit this API.
