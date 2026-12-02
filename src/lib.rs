@@ -1,30 +1,44 @@
 //! Authenticated, bounded request/result sessions over iroh.
 mod protocol;
 
-use std::{collections::HashSet, future::Future, net::SocketAddr, time::Duration};
+use std::{
+    collections::HashSet,
+    future::Future,
+    net::SocketAddr,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 use iroh::{
     Endpoint, RelayConfig, RelayMode, TransportAddr,
     endpoint::{
-        Connection, ConnectionError, PortmapperConfig, QuicTransportConfig, RecvStream, SendStream,
-        presets,
+        ConnectionError, PortmapperConfig, QuicTransportConfig, RecvStream, SendStream, presets,
     },
-    protocol::{AcceptError, ProtocolHandler, Router},
+    protocol::Router,
     tls::CaTlsConfig,
 };
 use thiserror::Error;
 use tokio::{sync::Semaphore, time::timeout};
 
+pub use iroh::endpoint::Connection;
+pub use iroh::protocol::{AcceptError, ProtocolHandler};
 pub use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
+
+/// Separate bootstrap protocol. The caller provides its token and approval policy.
+pub const PAIRING_ALPN: &[u8] = b"koel-relay/pair/1";
+pub type ApprovedClients = Arc<RwLock<HashSet<EndpointId>>>;
 
 use protocol::{ALPN, Kind};
 
 pub const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 const MAX_SESSIONS: usize = 8;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const HANDLER_TIMEOUT: Duration = Duration::from_secs(25);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Upload and wait for a result on an admitted session.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(240);
+/// Allows two serialized speech jobs plus host overhead.
+pub const HANDLER_TIMEOUT: Duration = Duration::from_secs(210);
+const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const DENIED: u32 = 1;
 const BUSY: u32 = 2;
 const PROTOCOL_FAILED: u32 = 3;
@@ -160,7 +174,7 @@ impl Node {
     {
         let addr = self.addr();
         let policy = HostPolicy {
-            paired_clients,
+            paired_clients: Arc::new(RwLock::new(paired_clients)),
             sessions: Semaphore::new(MAX_SESSIONS),
             handler,
         };
@@ -168,8 +182,55 @@ impl Node {
         Host { addr, router }
     }
 
+    /// Serve the application protocol and a distinct pairing protocol on one LAN socket.
+    pub fn serve_with_pairing<H, F, P>(
+        self,
+        paired_clients: ApprovedClients,
+        pairing: P,
+        handler: H,
+    ) -> Result<Host, Error>
+    where
+        H: Fn(EndpointId, Vec<u8>) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<Vec<u8>, HandlerError>> + Send,
+        P: ProtocolHandler,
+    {
+        if !matches!(self.transport, Transport::Lan { .. }) {
+            return Err(Error::InvalidTarget);
+        }
+        let addr = self.addr();
+        let policy = HostPolicy {
+            paired_clients,
+            sessions: Semaphore::new(MAX_SESSIONS),
+            handler,
+        };
+        let router = Router::builder(self.endpoint)
+            .accept(ALPN, policy)
+            .accept(PAIRING_ALPN, pairing)
+            .spawn();
+        Ok(Host { addr, router })
+    }
+
+    /// Open a pinned LAN connection for bootstrap only, before application admission.
+    pub async fn connect_pairing(&self, peer: EndpointAddr) -> Result<Connection, Error> {
+        if !matches!(self.transport, Transport::Lan { .. }) {
+            return Err(Error::InvalidTarget);
+        }
+        self.validate_target(&peer)?;
+        timeout(CONNECT_TIMEOUT, self.endpoint.connect(peer, PAIRING_ALPN))
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(transport_error)
+    }
+
     /// Authenticate the pinned host and wait for its app-level admission before returning.
     pub async fn connect(&self, peer: EndpointAddr) -> Result<Session, Error> {
+        self.validate_target(&peer)?;
+        timeout(CONNECT_TIMEOUT, self.connect_inner(peer))
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+
+    fn validate_target(&self, peer: &EndpointAddr) -> Result<(), Error> {
         if peer.addrs.len() != 1
             || !peer.addrs.iter().all(|addr| match (&self.transport, addr) {
                 (Transport::Lan { .. }, TransportAddr::Ip(addr)) => {
@@ -181,10 +242,7 @@ impl Node {
         {
             return Err(Error::InvalidTarget);
         }
-
-        timeout(CONNECT_TIMEOUT, self.connect_inner(peer))
-            .await
-            .map_err(|_| Error::Timeout)?
+        Ok(())
     }
 
     async fn connect_inner(&self, peer: EndpointAddr) -> Result<Session, Error> {
@@ -246,7 +304,7 @@ impl Host {
 }
 
 struct HostPolicy<H> {
-    paired_clients: HashSet<EndpointId>,
+    paired_clients: ApprovedClients,
     sessions: Semaphore,
     handler: H,
 }
@@ -263,7 +321,11 @@ where
     F: Future<Output = Result<Vec<u8>, HandlerError>> + Send,
 {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        if !self.paired_clients.contains(&conn.remote_id()) {
+        let approved = self
+            .paired_clients
+            .read()
+            .is_ok_and(|peers| peers.contains(&conn.remote_id()));
+        if !approved {
             conn.close(DENIED.into(), b"unpaired client");
             return Ok(());
         }
@@ -308,9 +370,12 @@ where
                 Ok(Ok(data)) if data.len() <= MAX_PAYLOAD_BYTES => (Kind::Result, data),
                 _ => (Kind::HandlerFailed, Vec::new()),
             };
-            timeout(REQUEST_TIMEOUT, protocol::write(&mut send, kind, &data))
-                .await
-                .map_err(|_| Error::Timeout)??;
+            timeout(
+                RESPONSE_WRITE_TIMEOUT,
+                protocol::write(&mut send, kind, &data),
+            )
+            .await
+            .map_err(|_| Error::Timeout)??;
         }
     }
 }

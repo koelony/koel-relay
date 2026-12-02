@@ -49,7 +49,7 @@ and a Mac model host.
    instead receive a multipart `file` and model field and return a `text` field.
    Smoke-test your exact endpoint locally first.
 3. In the async handler, limit concurrent model jobs, read the HTTP response
-   with a byte cap and use an HTTP timeout below KoelRelay's 25-second handler
+   with a byte cap and use an HTTP timeout below KoelRelay's 210-second handler
    limit. Parse the transcript and return its UTF-8 bytes. Map errors to
    `HandlerError`; keep server diagnostics on the host.
 
