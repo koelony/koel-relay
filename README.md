@@ -72,9 +72,11 @@ publication. The guides above are available directly in this repository.
   submitting prerecorded WAVs to a Mac running real local Whisper inference.
   The Android app displayed the expected transcript using the Rust relay path.
   The Windows client also confirmed unauthorized Host admission was blocked.
-- A physical Android microphone-to-transcript run, off-home cellular routing,
-  two-device offline LAN, and a Windows-hosted external model over relay remain
-  field tests. KoelRelay is intended for development use with synthetic data.
+- A physical Xperia recorded microphone audio and displayed the transcript
+  over direct Wi-Fi LAN. Munia Dev Relay on the Mac sent the audio to its
+  configured PC Speech server. This microphone test covered direct LAN only.
+  Off-home cellular and forced HTTPS relay with live microphone audio remain
+  untested, as do two-device offline LAN and a Windows-hosted model over relay. KoelRelay is intended for development use with synthetic data.
 
 ## Development
 
