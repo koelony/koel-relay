@@ -5,7 +5,7 @@ use std::{
     collections::HashSet,
     future::Future,
     net::SocketAddr,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 
@@ -227,14 +227,25 @@ impl Node {
         H: Fn(EndpointId, Vec<u8>) -> F + Send + Sync + 'static,
         F: Future<Output = Result<Vec<u8>, HandlerError>> + Send,
     {
+        self.serve_with_clients(Arc::new(RwLock::new(paired_clients)), handler)
+    }
+
+    /// Serve speech using a live allowlist. Use [`Host::replace_clients`] to apply a
+    /// grant change and disconnect removed peers while keeping other sessions running.
+    pub fn serve_with_clients<H, F>(self, paired_clients: ApprovedClients, handler: H) -> Host
+    where
+        H: Fn(EndpointId, Vec<u8>) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<Vec<u8>, HandlerError>> + Send,
+    {
         let addr = self.addr();
-        let policy = HostPolicy {
-            paired_clients: Arc::new(RwLock::new(paired_clients)),
-            sessions: Semaphore::new(MAX_SESSIONS),
-            handler,
-        };
+        let policy = HostPolicy::new(paired_clients, handler);
+        let access = policy.access.clone();
         let router = Router::builder(self.endpoint).accept(ALPN, policy).spawn();
-        Host { addr, router }
+        Host {
+            addr,
+            router,
+            access,
+        }
     }
 
     /// Serve the application protocol and a distinct pairing protocol on one LAN socket.
@@ -253,16 +264,17 @@ impl Node {
             return Err(Error::InvalidTarget);
         }
         let addr = self.addr();
-        let policy = HostPolicy {
-            paired_clients,
-            sessions: Semaphore::new(MAX_SESSIONS),
-            handler,
-        };
+        let policy = HostPolicy::new(paired_clients, handler);
+        let access = policy.access.clone();
         let router = Router::builder(self.endpoint)
             .accept(ALPN, policy)
             .accept(PAIRING_ALPN, pairing)
             .spawn();
-        Ok(Host { addr, router })
+        Ok(Host {
+            addr,
+            router,
+            access,
+        })
     }
 
     /// Open a pinned LAN connection for bootstrap only, before application admission.
@@ -345,11 +357,35 @@ async fn admit(conn: &Connection) -> Result<(SendStream, RecvStream), Error> {
 pub struct Host {
     addr: EndpointAddr,
     router: Router,
+    access: Arc<HostAccess>,
 }
 
 impl Host {
     pub fn addr(&self) -> &EndpointAddr {
         &self.addr
+    }
+
+    /// Replace the admission list and immediately close this listener's connections
+    /// to removed identities. Call on each listener sharing the allowlist.
+    pub fn replace_clients(&self, clients: &HashSet<EndpointId>) {
+        let mut approved = self
+            .access
+            .clients
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        approved.clone_from(clients);
+        let mut connections = self
+            .access
+            .connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        connections.retain(|conn| {
+            if !approved.contains(&conn.remote_id()) {
+                conn.close(DENIED.into(), b"access removed");
+                return false;
+            }
+            conn.close_reason().is_none()
+        });
     }
 
     /// Close active sessions and stop accepting new connections.
@@ -358,10 +394,53 @@ impl Host {
     }
 }
 
+struct HostAccess {
+    clients: ApprovedClients,
+    connections: Mutex<Vec<Connection>>,
+}
+
 struct HostPolicy<H> {
-    paired_clients: ApprovedClients,
+    access: Arc<HostAccess>,
     sessions: Semaphore,
     handler: H,
+}
+
+impl<H> HostPolicy<H> {
+    fn new(clients: ApprovedClients, handler: H) -> Self {
+        Self {
+            access: Arc::new(HostAccess {
+                clients,
+                connections: Mutex::new(Vec::new()),
+            }),
+            sessions: Semaphore::new(MAX_SESSIONS),
+            handler,
+        }
+    }
+
+    fn admit(&self, conn: &Connection) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        // Keep the membership read lock through registration so removal cannot miss a new session.
+        let clients = self.access.clients.read();
+        if !clients
+            .as_ref()
+            .is_ok_and(|peers| peers.contains(&conn.remote_id()))
+        {
+            conn.close(DENIED.into(), b"unpaired client");
+            return None;
+        }
+        let Ok(permit) = self.sessions.try_acquire() else {
+            conn.close(BUSY.into(), b"host busy");
+            return None;
+        };
+        let mut connections = self
+            .access
+            .connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        connections.retain(|active| active.close_reason().is_none());
+        connections.push(conn.clone());
+        drop(clients);
+        Some(permit)
+    }
 }
 
 impl<H> std::fmt::Debug for HostPolicy<H> {
@@ -376,16 +455,7 @@ where
     F: Future<Output = Result<Vec<u8>, HandlerError>> + Send,
 {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        let approved = self
-            .paired_clients
-            .read()
-            .is_ok_and(|peers| peers.contains(&conn.remote_id()));
-        if !approved {
-            conn.close(DENIED.into(), b"unpaired client");
-            return Ok(());
-        }
-        let Ok(_permit) = self.sessions.try_acquire() else {
-            conn.close(BUSY.into(), b"host busy");
+        let Some(_permit) = self.admit(&conn) else {
             return Ok(());
         };
 
