@@ -1599,9 +1599,11 @@ name = "koel-relay"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "clap",
  "iroh",
  "iroh-relay",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

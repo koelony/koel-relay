@@ -63,6 +63,97 @@ async fn same_identity_direct_then_forced_relay() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn grant_updates_only_interrupt_the_removed_client() -> anyhow::Result<()> {
+    use tokio::sync::Notify;
+
+    let a_key = SecretKey::generate();
+    let b_key = SecretKey::generate();
+    let a_id = a_key.public();
+    let b_id = b_key.public();
+    let a = Node::bind(a_key, loopback_lan()).await?;
+    let b = Node::bind(b_key, loopback_lan()).await?;
+    let holding = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let host = Node::bind(SecretKey::generate(), loopback_lan())
+        .await?
+        .serve(HashSet::from([a_id]), {
+            let holding = holding.clone();
+            let release = release.clone();
+            move |_, payload| {
+                let holding = holding.clone();
+                let release = release.clone();
+                async move {
+                    if payload == b"hold" {
+                        holding.notify_one();
+                        release.notified().await;
+                    }
+                    Ok(payload)
+                }
+            }
+        });
+    let mut a_session = a.connect(host.addr().clone()).await?;
+    let first = tokio::spawn(async move {
+        let answer = a_session.request(b"hold").await;
+        (a_session, answer)
+    });
+    timeout(Duration::from_secs(3), holding.notified()).await?;
+    host.replace_clients(&HashSet::from([a_id, b_id]));
+    let mut b_session = b.connect(host.addr().clone()).await?;
+    assert_eq!(b_session.request(b"B").await?, b"B");
+    host.replace_clients(&HashSet::from([a_id]));
+    // Re-granting B cannot resurrect its revoked session.
+    host.replace_clients(&HashSet::from([a_id, b_id]));
+    assert!(
+        timeout(Duration::from_secs(2), b_session.request(b"B"))
+            .await?
+            .is_err()
+    );
+    release.notify_one();
+    let (mut a_session, answer) = first.await?;
+    assert_eq!(answer?, b"hold");
+    let mut b_session = b.connect(host.addr().clone()).await?;
+    let second = tokio::spawn(async move { a_session.request(b"hold").await });
+    timeout(Duration::from_secs(3), holding.notified()).await?;
+    host.replace_clients(&HashSet::from([b_id]));
+    assert!(timeout(Duration::from_secs(2), second).await??.is_err());
+    assert!(matches!(
+        a.connect(host.addr().clone()).await,
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(
+        b_session.request(b"still connected").await?,
+        b"still connected"
+    );
+    host.shutdown().await?;
+    a.close().await;
+    b.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn poisoned_shared_allowlist_denies_admission() -> anyhow::Result<()> {
+    let key = SecretKey::generate();
+    let clients = Arc::new(RwLock::new(HashSet::from([key.public()])));
+    let shared = clients.clone();
+    let _ = std::thread::spawn(move || {
+        let _updating = shared.write().unwrap();
+        panic!("interrupted allowlist update");
+    })
+    .join();
+    let host = Node::bind(SecretKey::generate(), loopback_lan())
+        .await?
+        .serve_with_clients(clients, |_, payload| async move { Ok(payload) });
+    let client = Node::bind(key, loopback_lan()).await?;
+    assert!(matches!(
+        client.connect(host.addr().clone()).await,
+        Err(Error::Unauthorized)
+    ));
+    host.shutdown().await?;
+    client.close().await;
+    Ok(())
+}
+
 #[derive(Debug)]
 struct RelayClients([EndpointId; 3]);
 
