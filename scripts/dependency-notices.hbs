@@ -1,0 +1,13 @@
+KoelRelay third-party license notices
+These notices cover the dependency set for all distributed CLI targets.
+
+{{#each licenses}}
+{{name}} ({{id}})
+Used by:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

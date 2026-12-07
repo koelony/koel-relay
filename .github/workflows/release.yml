@@ -1,0 +1,172 @@
+name: CLI release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/**"
+      - "about.toml"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - "CHANGELOG.md"
+      - "LICENSE"
+      - "README.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  notices:
+    name: Validate version and collect dependency notices
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - name: Check version
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT" == push ]]; then
+            python scripts/release.py check --tag "$GITHUB_REF_NAME"
+          else
+            python scripts/release.py check
+          fi
+      - name: Generate third-party notices
+        shell: bash
+        run: |
+          asset=cargo-about-0.9.3-x86_64-unknown-linux-musl
+          curl --fail --silent --show-error --location \
+            "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$asset.tar.gz" \
+            --output "$RUNNER_TEMP/$asset.tar.gz"
+          printf '%s  %s\n' 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4 \
+            "$RUNNER_TEMP/$asset.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$asset.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$asset/cargo-about" generate --locked --fail \
+            scripts/dependency-notices.hbs --output-file THIRD-PARTY-LICENSES.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dependency-notices
+          path: THIRD-PARTY-LICENSES.txt
+          if-no-files-found: error
+
+  build:
+    name: CLI (${{ matrix.target }})
+    needs: notices
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            binary: koel-relay
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            binary: koel-relay
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            binary: koel-relay.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dependency-notices
+      - name: Test and build
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup component add rust-docs
+          cargo test --locked --target "$TARGET" --all-targets --all-features
+          cargo build --locked --target "$TARGET" --release --bin koel-relay
+      - name: Run local echo and package the CLI
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CLI: ${{ matrix.binary }}
+        run: |
+          binary="target/$TARGET/release/$CLI"
+          python scripts/release.py smoke "$binary"
+          python scripts/release.py package "$binary" "$TARGET" THIRD-PARTY-LICENSES.txt packages
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cli-${{ matrix.target }}
+          path: packages/*
+          if-no-files-found: error
+          compression-level: 0
+
+  assemble:
+    name: Write checksums and upload release artifacts
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: cli-*
+          path: release
+          merge-multiple: true
+      - run: python scripts/release.py checksums release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: koel-relay-release
+          path: release/*
+          if-no-files-found: error
+          compression-level: 0
+
+  draft:
+    name: Create draft release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: assemble
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: koel-relay-release
+          path: release
+      - name: Verify and attach the assets
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          flags=(--draft)
+          if [[ "${GITHUB_REF_NAME%%+*}" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          python ../scripts/release.py notes > "$RUNNER_TEMP/koel-relay-notes.md"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            "${flags[@]}" --title "KoelRelay $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/koel-relay-notes.md" \
+            ./*.tar.gz ./*.zip ./SHA256SUMS
