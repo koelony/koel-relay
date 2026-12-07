@@ -243,7 +243,24 @@ async fn resolve_pinned(code: &Code, addr: SocketAddr, key: SecretKey) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::UdpSocket;
+    use std::{io::ErrorKind, net::UdpSocket};
+
+    async fn assert_socket_released(addr: SocketAddr) {
+        // iroh closes the UDP socket when the last endpoint handle is dropped.
+        timeout(Duration::from_secs(3), async {
+            loop {
+                match UdpSocket::bind(addr) {
+                    Ok(_) => return,
+                    Err(error) if error.kind() == ErrorKind::AddrInUse => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(error) => panic!("could not rebind {addr}: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("lookup socket remained bound after shutdown");
+    }
 
     #[test]
     fn interoperable_manual_code_vector() {
@@ -314,7 +331,7 @@ mod tests {
                 .is_err()
         );
         listener.close().await;
-        assert!(UdpSocket::bind(addr).is_ok());
+        assert_socket_released(addr).await;
     }
 
     #[tokio::test]
@@ -327,13 +344,7 @@ mod tests {
         drop(occupied);
         let listener = Listener::bind(&code, addr, expires, || None).await.unwrap();
         tokio::time::sleep_until(expires).await;
-        timeout(Duration::from_secs(3), async {
-            while UdpSocket::bind(addr).is_err() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
+        assert_socket_released(addr).await;
         listener.close().await;
     }
 }
