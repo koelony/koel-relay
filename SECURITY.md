@@ -1,13 +1,14 @@
 # Security
 
-KoelRelay is a developer preview. Report issues that could compromise peer
-authentication, authorization or data confidentiality privately. Use GitHub's
-[Report a vulnerability](https://github.com/koelony/koel-relay/security/advisories/new)
-form when available. You can also send a private
-message to [Koelony on LinkedIn](https://www.linkedin.com/company/koelony),
-the contact listed by [Koelony](https://koelony.com/privacy/).
+KoelRelay is a developer preview. The API and wire format may change in later
+0.x versions. Use synthetic data when evaluating the preview.
 
-Include the affected commit and platform, the conditions needed to observe
-the issue, and a minimal reproduction using synthetic data. Keep credentials,
-device keys and private recordings out of reports and public issues. For
-ordinary bugs and documentation feedback, use [GitHub Issues](https://github.com/koelony/koel-relay/issues).
+Report issues that could compromise peer authentication, authorization or
+data confidentiality through GitHub's private
+[Report a vulnerability](https://github.com/koelony/koel-relay/security/advisories/new)
+form. Include the affected revision and platform, the expected and observed
+behavior, and steps using synthetic data. Keep credentials, private device
+keys, access tokens, pairing codes and personal data out of reports.
+
+Use [GitHub Issues](https://github.com/koelony/koel-relay/issues) for ordinary
+bugs and documentation feedback.

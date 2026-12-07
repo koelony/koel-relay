@@ -33,9 +33,9 @@ This is a local socket setting. Peers can choose it independently.
    the verified Host ID on the client. Treat a socket address or relay URL as
    a locator.
 2. Put every approved client ID in the host allowlist passed to
-   `Node::serve(approved_ids, handler)`. The host takes a snapshot at startup.
-   To add or revoke a client, call `Host::shutdown()` and restart with the same
-   key and the updated allowlist. All existing sessions are closed on shutdown.
+   `Node::serve(approved_ids, handler)`. Call `Host::replace_clients(&approved_ids)`
+   to update admission and close connections for removed clients. Call it on
+   each listener when they share an allowlist.
 3. For relay mode, choose an approved iroh relay that accepts both endpoint
    IDs and use the same HTTPS URL on both peers. HTTPS authenticates the relay
    hostname against embedded WebPKI roots. Endpoint-authenticated QUIC inside
@@ -51,20 +51,33 @@ For request-to-connect pairing on direct LAN, use
 `Node::serve_with_pairing(approved_clients, pairing, handler)`. It registers
 the application's pairing handler under `koel-relay/pair/1` on the same
 socket. The client calls `Node::connect_pairing(addr)` with the pinned host
-ID. The application verifies the pairing request and updates the shared
-`ApprovedClients` set. The host checks this set when admitting each new
-application connection. Removing an ID leaves existing sessions open. Munia Dev
-Relay also checks the current allowlist before each speech job starts inference,
-including jobs that waited in the queue.
+ID. The application verifies the pairing request. Update admission through
+`Host::replace_clients` after the application's approval. Applications can
+still check their current policy before running queued work.
 
-Use stable identities and the same application approval when changing transport
-policies. The preview CLI uses manual approval and explicit locators. Built-in
-QR enrollment for the library and CLI, discovery and automatic handover between
-policies are future work. Munia Dev Relay implements QR v2 enrollment at the
-application layer. The phone scans the host locator, public ID and short-lived
-token, then requests approval on the Mac over the LAN pairing connection.
+## Short pairing on LAN
+
+An application can offer a short-lived, 12-character code to help a user
+retrieve the host ID, port, display name and an application-issued approval
+token. Generate a fresh `short_pairing::Code` with `Code::generate` and display
+`Code::grouped()` only to the person pairing. Open a temporary
+`short_pairing::Listener` with an expiry and a callback that supplies only the
+current offer. The client parses the code and calls `short_pairing::resolve`
+with the lookup address supplied separately. Lookup accepts private IPv4 or
+shared address space with a routable socket on the local network.
+
+Use the returned ID to pin the actual host and complete the application's
+approval flow. The code gates lookup. The application still validates the token,
+gets approval and grants the client ID. Close the lookup listener when the
+offer is withdrawn. Keep active codes and tokens out of logs.
+
+The preview CLI uses manual approvals and explicit locators. Applications own
+discovery and pairing UI. Automatic handover between transport policies is
+future work.
 
 ## Version 1 wire format
+
+This is the current developer-preview format. It may change in later 0.x versions.
 
 The full QUIC handshake completes before application admission. The host
 checks the authenticated client ID, reads an empty `Hello`, and sends an empty
