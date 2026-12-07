@@ -1,4 +1,37 @@
-# Embed a host on Windows
+# Use KoelRelay on Windows
+
+## Try the CLI
+
+Open two PowerShell windows in the extracted release directory or source
+checkout. In the first, use the path for your binary:
+
+```powershell
+$bin = (Resolve-Path '.\koel-relay.exe').Path
+# From source, use (Resolve-Path '.\target\debug\koel-relay.exe').Path.
+$scratch = Join-Path $env:LOCALAPPDATA ("koel-relay-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $scratch | Out-Null
+$hostKey = Join-Path $scratch 'host.key'
+$clientKey = Join-Path $scratch 'client.key'
+$hostId = & $bin id $hostKey
+$clientId = & $bin id $clientKey
+Write-Host "Host ID: $hostId"
+Write-Host "Client key file: $clientKey"
+& $bin serve --identity $hostKey --allow $clientId --bind '127.0.0.1:40123'
+```
+
+In the second, set `$bin` to the same binary path and paste the printed values.
+
+```powershell
+$bin = (Resolve-Path '.\koel-relay.exe').Path
+$hostId = 'PASTE_HOST_ID'
+$clientKey = 'PASTE_CLIENT_KEY_PATH'
+& $bin request --identity $clientKey --host $hostId --bind '127.0.0.1:0' --addr '127.0.0.1:40123' --message 'synthetic speech'
+```
+
+The reply is `synthetic speech` and the diagnostic is `path=Some(Direct)`.
+Press Ctrl-C in the first terminal to stop the host.
+
+## Test an embedded host
 
 Use Rustup with the MSVC toolchain and Visual Studio Build Tools with the
 Desktop development with C++ workload. The same [Rust host example](../../examples/desktop_host.rs)
