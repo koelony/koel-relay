@@ -26,6 +26,8 @@ pub use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 
 /// Separate bootstrap protocol. The caller provides its token and approval policy.
 pub const PAIRING_ALPN: &[u8] = b"koel-relay/pair/1";
+pub mod short_pairing;
+
 pub type ApprovedClients = Arc<RwLock<HashSet<EndpointId>>>;
 
 use protocol::{ALPN, Kind};

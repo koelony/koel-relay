@@ -23,6 +23,8 @@ default = ["cli"]
 cli = ["dep:clap", "dep:tempfile", "tokio/rt-multi-thread", "tokio/signal"]
 
 [dependencies]
+blake3 = "1"
+subtle = "2"
 anyhow = "1"
 clap = { version = "4", features = ["derive"], optional = true }
 iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring"] }
