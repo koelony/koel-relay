@@ -427,3 +427,44 @@ async fn relay_first_session_upgrades_and_reuses_its_stream() -> anyhow::Result<
     fixture.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn unknown_peer_refresh_must_update_the_allowlist_before_dispatch() -> anyhow::Result<()> {
+    let approved = Arc::new(RwLock::new(HashSet::new()));
+    let good = Node::bind(SecretKey::generate(), loopback_lan()).await?;
+    let denied = Node::bind(SecretKey::generate(), loopback_lan()).await?;
+    let good_id = good.addr().id;
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let host = Node::bind(SecretKey::generate(), loopback_lan())
+        .await?
+        .serve_with_admission_refresh(
+            approved.clone(),
+            IDLE_TIMEOUT,
+            {
+                let refreshes = refreshes.clone();
+                move |peer| {
+                    let approved = approved.clone();
+                    let refreshes = refreshes.clone();
+                    async move {
+                        refreshes.fetch_add(1, Ordering::SeqCst);
+                        if peer == good_id {
+                            approved.write().unwrap().insert(peer);
+                        }
+                    }
+                }
+            },
+            |_, bytes| async move { Ok(bytes) },
+        );
+    assert!(matches!(
+        denied.connect(host.addr().clone()).await,
+        Err(Error::Unauthorized)
+    ));
+    let mut session = good.connect(host.addr().clone()).await?;
+    assert!(session.is_open());
+    assert_eq!(session.request(b"one").await?, b"one");
+    assert_eq!(session.request(b"two").await?, b"two");
+    let _another = good.connect(host.addr().clone()).await?;
+    assert_eq!(refreshes.load(Ordering::SeqCst), 2);
+    host.shutdown().await?;
+    Ok(())
+}
