@@ -5,6 +5,7 @@ use std::{
     collections::HashSet,
     future::Future,
     net::SocketAddr,
+    pin::Pin,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
@@ -32,6 +33,9 @@ pub const PAIRING_ALPN: &[u8] = b"koel-relay/pair/1";
 pub mod short_pairing;
 
 pub type ApprovedClients = Arc<RwLock<HashSet<EndpointId>>>;
+
+type AdmissionRefresh =
+    Box<dyn Fn(EndpointId) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 use protocol::{ALPN, Kind};
 
@@ -224,6 +228,7 @@ impl Node {
             .max_concurrent_bidi_streams(1u32.into())
             .max_concurrent_uni_streams(0u32.into())
             .enable_segmentation_offload(options.segmentation_offload)
+            .keep_alive_interval(Duration::from_secs(15))
             .build();
         let builder = Endpoint::builder(presets::Minimal)
             .secret_key(secret)
@@ -309,8 +314,48 @@ impl Node {
         H: Fn(EndpointId, Vec<u8>) -> F + Send + Sync + 'static,
         F: Future<Output = Result<Vec<u8>, HandlerError>> + Send,
     {
+        self.serve_policy(paired_clients, idle_timeout, None, handler)
+    }
+
+    /// Give the application a bounded chance to refresh admission for an authenticated,
+    /// currently unknown peer. The callback must update the shared allowlist itself.
+    /// Only one callback runs at a time. The allowlist is checked again before any payload
+    /// can reach the handler. Applications should rate-limit external lookups.
+    pub fn serve_with_admission_refresh<H, F, R, RF>(
+        self,
+        paired_clients: ApprovedClients,
+        idle_timeout: Duration,
+        refresh: R,
+        handler: H,
+    ) -> Host
+    where
+        H: Fn(EndpointId, Vec<u8>) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<Vec<u8>, HandlerError>> + Send,
+        R: Fn(EndpointId) -> RF + Send + Sync + 'static,
+        RF: Future<Output = ()> + Send + 'static,
+    {
+        self.serve_policy(
+            paired_clients,
+            idle_timeout,
+            Some(Box::new(move |peer| Box::pin(refresh(peer)))),
+            handler,
+        )
+    }
+
+    fn serve_policy<H, F>(
+        self,
+        paired_clients: ApprovedClients,
+        idle_timeout: Duration,
+        refresh: Option<AdmissionRefresh>,
+        handler: H,
+    ) -> Host
+    where
+        H: Fn(EndpointId, Vec<u8>) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<Vec<u8>, HandlerError>> + Send,
+    {
         let addr = self.addr();
-        let policy = HostPolicy::new(paired_clients, handler, self.multipath, idle_timeout);
+        let mut policy = HostPolicy::new(paired_clients, handler, self.multipath, idle_timeout);
+        policy.refresh = refresh;
         let access = policy.access.clone();
         let router = Router::builder(self.endpoint).accept(ALPN, policy).spawn();
         Host {
@@ -539,6 +584,8 @@ struct HostAccess {
 struct HostPolicy<H> {
     access: Arc<HostAccess>,
     sessions: Semaphore,
+    refresh: Option<AdmissionRefresh>,
+    refresh_slot: Semaphore,
     handler: H,
     multipath: bool,
     idle_timeout: Duration,
@@ -552,6 +599,8 @@ impl<H> HostPolicy<H> {
                 connections: Mutex::new(Vec::new()),
             }),
             sessions: Semaphore::new(MAX_SESSIONS),
+            refresh: None,
+            refresh_slot: Semaphore::new(1),
             handler,
             multipath,
             idle_timeout,
@@ -596,6 +645,20 @@ where
     F: Future<Output = Result<Vec<u8>, HandlerError>> + Send,
 {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let peer = conn.remote_id();
+        if let Some(refresh) = &self.refresh
+            && self
+                .access
+                .clients
+                .read()
+                .is_ok_and(|peers| !peers.contains(&peer))
+            && let Ok(_permit) = self.refresh_slot.try_acquire()
+        {
+            tokio::select! {
+                _ = conn.closed() => return Ok(()),
+                _ = timeout(Duration::from_secs(4), refresh(peer)) => {}
+            }
+        }
         let Some(_permit) = self.admit(&conn) else {
             return Ok(());
         };
@@ -677,6 +740,13 @@ impl Drop for SessionIo {
 }
 
 impl Session {
+    /// Whether the ordered stream still holds an open connection.
+    pub fn is_open(&self) -> bool {
+        self.io
+            .as_ref()
+            .is_some_and(|io| io.conn.close_reason().is_none())
+    }
+
     pub fn selected_path(&self) -> Option<Path> {
         let paths = self.io.as_ref()?.conn.paths();
         let path = paths.iter().find(|path| path.is_selected())?;
