@@ -330,3 +330,100 @@ async fn dev_ca_requires_https() {
     let result = Node::bind_dev_relay(SecretKey::generate(), url, vec![]).await;
     assert!(matches!(result, Err(Error::InvalidRelayUrl)));
 }
+
+#[tokio::test]
+async fn relay_first_session_upgrades_and_reuses_its_stream() -> anyhow::Result<()> {
+    let (certs, server_config) = self_signed_tls_certs_and_config();
+    let mut relay = ServerRelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+    relay.tls = Some(TlsConfig::new(
+        (Ipv4Addr::LOCALHOST, 0),
+        CertConfig::Manual { server_config },
+    ));
+    let mut config = ServerConfig::default();
+    config.relay = Some(relay);
+    config.quic = Some(iroh_relay::server::QuicConfig::new((
+        Ipv4Addr::LOCALHOST,
+        0,
+    )));
+    let fixture = Server::spawn(config).await?;
+    let url: RelayUrl = format!("https://{}", fixture.https_addr().unwrap()).parse()?;
+    let qad = RelayQuicConfig::new(fixture.quic_addr().unwrap().port());
+    let ca = CaTlsConfig::custom_roots(certs);
+    let [host_key, client_key, forced_key] = std::array::from_fn(|_| SecretKey::generate());
+    let host_id = host_key.public();
+    let client_id = client_key.public();
+    let transport = Transport::RelayOnly { url: url.clone() };
+    let bind = (Ipv4Addr::UNSPECIFIED, 0).into();
+    let direct = Some((bind, qad));
+    let host_node = Node::bind_transport(
+        host_key,
+        transport.clone(),
+        ca.clone(),
+        NodeOptions::default(),
+        direct.clone(),
+    )
+    .await?;
+    tokio::time::timeout(Duration::from_secs(5), host_node.endpoint.online()).await?;
+    let host = host_node.serve(
+        HashSet::from([client_id, forced_key.public()]),
+        |_, payload| async move { Ok(payload) },
+    );
+    let client = Node::bind_transport(
+        client_key,
+        transport,
+        ca.clone(),
+        NodeOptions::default(),
+        direct,
+    )
+    .await?;
+    assert!(client.endpoint.address_lookup()?.is_empty());
+
+    // Supply only the host key and relay. The direct candidates come from QUIC path discovery.
+    let start = std::time::Instant::now();
+    let mut session = client
+        .connect(EndpointAddr::new(host_id).with_relay_url(url))
+        .await?;
+    let conn = session.io.as_ref().unwrap().conn.clone();
+    assert!(conn.paths().iter().any(|path| path.is_relay()));
+    assert_eq!(session.request(b"first").await?, b"first");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut paths = conn.paths_stream();
+        while let Some(snapshot) = paths.next().await {
+            if snapshot
+                .iter()
+                .any(|path| path.is_ip() && path.is_selected())
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+        anyhow::bail!("session closed before a direct path was selected")
+    })
+    .await??;
+    eprintln!("relay contact to direct selection: {:?}", start.elapsed());
+    assert_eq!(session.request(b"second").await?, b"second");
+    assert_eq!(session.selected_path(), Some(Path::Direct));
+
+    // A forced-relay peer has no UDP candidates. The multipath host still serves it.
+    let relay_url = host.addr().relay_urls().next().unwrap().clone();
+    drop(session);
+    client.close().await;
+    let client = Node::bind_with_tls(
+        forced_key,
+        Transport::RelayOnly {
+            url: relay_url.clone(),
+        },
+        ca,
+        NodeOptions::default(),
+    )
+    .await?;
+    let mut fallback = client
+        .connect(EndpointAddr::new(host_id).with_relay_url(relay_url))
+        .await?;
+    assert_eq!(fallback.request(b"fallback").await?, b"fallback");
+    assert_eq!(fallback.selected_path(), Some(Path::Relay));
+    drop(fallback);
+    client.close().await;
+    host.shutdown().await?;
+    fixture.shutdown().await?;
+    Ok(())
+}

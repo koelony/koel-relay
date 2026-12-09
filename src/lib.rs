@@ -9,14 +9,17 @@ use std::{
     time::Duration,
 };
 
+use futures_util::StreamExt;
 use iroh::{
     Endpoint, RelayConfig, RelayMode, TransportAddr,
     endpoint::{
-        ConnectionError, PortmapperConfig, QuicTransportConfig, RecvStream, SendStream, presets,
+        ConnectionError, PathEvent, PortmapperConfig, QuicTransportConfig, RecvStream, SendStream,
+        presets,
     },
     protocol::Router,
     tls::CaTlsConfig,
 };
+use iroh_relay::RelayQuicConfig;
 use thiserror::Error;
 use tokio::{sync::Semaphore, time::timeout};
 
@@ -121,6 +124,7 @@ impl Default for NodeOptions {
 pub struct Node {
     endpoint: Endpoint,
     transport: Transport,
+    multipath: bool,
 }
 
 impl Node {
@@ -164,12 +168,58 @@ impl Node {
         .await
     }
 
+    /// Bind one endpoint for direct UDP and a supplied HTTPS relay. QUIC address discovery
+    /// uses the same relay, and a session can move between paths without reconnecting.
+    pub async fn bind_multipath(
+        secret: SecretKey,
+        url: RelayUrl,
+        bind: SocketAddr,
+    ) -> Result<Self, Error> {
+        Self::bind_transport(
+            secret,
+            Transport::RelayOnly { url },
+            CaTlsConfig::default(),
+            NodeOptions::default(),
+            Some((bind, RelayQuicConfig::default())),
+        )
+        .await
+    }
+
+    /// Bind a multipath endpoint with a dedicated development CA.
+    #[cfg(all(feature = "dev-relay-ca", debug_assertions))]
+    pub async fn bind_dev_multipath(
+        secret: SecretKey,
+        url: RelayUrl,
+        bind: SocketAddr,
+        ca_der: Vec<u8>,
+    ) -> Result<Self, Error> {
+        Self::bind_transport(
+            secret,
+            Transport::RelayOnly { url },
+            CaTlsConfig::custom_roots([ca_der.into()]),
+            NodeOptions::default(),
+            Some((bind, RelayQuicConfig::default())),
+        )
+        .await
+    }
+
     async fn bind_with_tls(
         secret: SecretKey,
         transport: Transport,
         ca: CaTlsConfig,
         options: NodeOptions,
     ) -> Result<Self, Error> {
+        Self::bind_transport(secret, transport, ca, options, None).await
+    }
+
+    async fn bind_transport(
+        secret: SecretKey,
+        transport: Transport,
+        ca: CaTlsConfig,
+        options: NodeOptions,
+        direct: Option<(SocketAddr, RelayQuicConfig)>,
+    ) -> Result<Self, Error> {
+        let multipath = direct.is_some();
         let quic = QuicTransportConfig::builder()
             .max_concurrent_bidi_streams(1u32.into())
             .max_concurrent_uni_streams(0u32.into())
@@ -189,7 +239,13 @@ impl Node {
                 .map_err(transport_error)?,
             Transport::RelayOnly { url } => {
                 check_relay_url(url)?;
-                let relay = RelayConfig::new(url.clone(), None);
+                let (builder, qad) = match direct {
+                    Some((bind, qad)) => {
+                        (builder.bind_addr(bind).map_err(transport_error)?, Some(qad))
+                    }
+                    None => (builder, None),
+                };
+                let relay = RelayConfig::new(url.clone(), qad);
                 builder
                     .ca_tls_config(ca)
                     .relay_mode(RelayMode::Custom(relay.into()))
@@ -197,7 +253,8 @@ impl Node {
         };
 
         let endpoint = builder.bind().await.map_err(transport_error)?;
-        if matches!(transport, Transport::RelayOnly { .. })
+        if !multipath
+            && matches!(transport, Transport::RelayOnly { .. })
             && timeout(CONNECT_TIMEOUT, endpoint.online()).await.is_err()
         {
             endpoint.close().await;
@@ -206,21 +263,20 @@ impl Node {
         Ok(Self {
             endpoint,
             transport,
+            multipath,
         })
     }
 
     /// Public identity and the direct bound socket or explicitly configured relay locator.
     pub fn addr(&self) -> EndpointAddr {
-        let addresses = match &self.transport {
-            Transport::Lan { .. } => self
-                .endpoint
-                .bound_sockets()
-                .into_iter()
-                .map(TransportAddr::Ip)
-                .collect(),
-            Transport::RelayOnly { url } => vec![TransportAddr::Relay(url.clone())],
-        };
-        EndpointAddr::from_parts(self.endpoint.id(), addresses)
+        let mut address = EndpointAddr::new(self.endpoint.id());
+        if let Transport::RelayOnly { url } = &self.transport {
+            address = address.with_relay_url(url.clone());
+        }
+        for socket in self.endpoint.bound_sockets() {
+            address = address.with_ip_addr(socket);
+        }
+        address
     }
 
     /// Consume the endpoint and start serving the device IDs explicitly approved by the owner.
@@ -240,7 +296,7 @@ impl Node {
         F: Future<Output = Result<Vec<u8>, HandlerError>> + Send,
     {
         let addr = self.addr();
-        let policy = HostPolicy::new(paired_clients, handler);
+        let policy = HostPolicy::new(paired_clients, handler, self.multipath);
         let access = policy.access.clone();
         let router = Router::builder(self.endpoint).accept(ALPN, policy).spawn();
         Host {
@@ -266,7 +322,7 @@ impl Node {
             return Err(Error::InvalidTarget);
         }
         let addr = self.addr();
-        let policy = HostPolicy::new(paired_clients, handler);
+        let policy = HostPolicy::new(paired_clients, handler, self.multipath);
         let access = policy.access.clone();
         let router = Router::builder(self.endpoint)
             .accept(ALPN, policy)
@@ -300,10 +356,12 @@ impl Node {
     }
 
     fn validate_target(&self, peer: &EndpointAddr) -> Result<(), Error> {
-        if peer.addrs.len() != 1
+        if peer.addrs.is_empty()
+            || (!self.multipath && peer.addrs.len() != 1)
             || !peer.addrs.iter().all(|addr| match (&self.transport, addr) {
-                (Transport::Lan { .. }, TransportAddr::Ip(addr)) => {
-                    !addr.ip().is_unspecified() && !addr.ip().is_multicast() && addr.port() != 0
+                (Transport::Lan { .. }, TransportAddr::Ip(addr)) => valid_ip_locator(addr),
+                (Transport::RelayOnly { .. }, TransportAddr::Ip(addr)) => {
+                    self.multipath && valid_ip_locator(addr)
                 }
                 (Transport::RelayOnly { url }, TransportAddr::Relay(peer_url)) => url == peer_url,
                 _ => false,
@@ -311,6 +369,7 @@ impl Node {
         {
             return Err(Error::InvalidTarget);
         }
+
         Ok(())
     }
 
@@ -320,6 +379,9 @@ impl Node {
             .connect(peer, ALPN)
             .await
             .map_err(transport_error)?;
+        if self.multipath {
+            watch_paths(&conn, "client");
+        }
         match admit(&conn).await {
             Ok((send, recv)) => Ok(Session {
                 io: Some(SessionIo { conn, send, recv }),
@@ -354,6 +416,65 @@ async fn admit(conn: &Connection) -> Result<(SendStream, RecvStream), Error> {
     protocol::write(&mut send, Kind::Hello, &[]).await?;
     protocol::read(&mut recv, &[Kind::Ready]).await?;
     Ok((send, recv))
+}
+
+fn valid_ip_locator(addr: &SocketAddr) -> bool {
+    !addr.ip().is_unspecified() && !addr.ip().is_multicast() && addr.port() != 0
+}
+
+fn watch_paths(conn: &Connection, side: &'static str) {
+    fn kind(addr: &TransportAddr) -> &'static str {
+        match addr {
+            TransportAddr::Ip(SocketAddr::V4(addr))
+                if matches!(addr.ip().octets(), [100, 64..=127, _, _]) =>
+            {
+                "tailscale"
+            }
+            TransportAddr::Ip(_) => "direct",
+            TransportAddr::Relay(_) => "relay",
+            _ => "unknown",
+        }
+    }
+
+    let mut events = conn.path_events();
+    let conn = conn.clone();
+    let started = std::time::Instant::now();
+    let selected = || {
+        conn.paths()
+            .iter()
+            .find(|path| path.is_selected())
+            .map_or("unknown", |path| kind(path.remote_addr()))
+    };
+    let mut previous = selected();
+    tracing::info!(
+        side,
+        path = previous,
+        elapsed_ms = 0,
+        "KoelRelay session path"
+    );
+    tokio::spawn(async move {
+        while let Some(event) = events.next().await {
+            let path = match event {
+                PathEvent::Selected { remote_addr, .. } => kind(&remote_addr),
+                PathEvent::Lagged { .. } => conn
+                    .paths()
+                    .iter()
+                    .find(|path| path.is_selected())
+                    .map_or("unknown", |path| kind(path.remote_addr())),
+                _ => continue,
+            };
+            if path != previous {
+                tracing::info!(
+                    side,
+                    from = previous,
+                    to = path,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "KoelRelay session path changed"
+                );
+                previous = path;
+            }
+        }
+    });
 }
 
 pub struct Host {
@@ -405,10 +526,11 @@ struct HostPolicy<H> {
     access: Arc<HostAccess>,
     sessions: Semaphore,
     handler: H,
+    multipath: bool,
 }
 
 impl<H> HostPolicy<H> {
-    fn new(clients: ApprovedClients, handler: H) -> Self {
+    fn new(clients: ApprovedClients, handler: H, multipath: bool) -> Self {
         Self {
             access: Arc::new(HostAccess {
                 clients,
@@ -416,6 +538,7 @@ impl<H> HostPolicy<H> {
             }),
             sessions: Semaphore::new(MAX_SESSIONS),
             handler,
+            multipath,
         }
     }
 
@@ -461,6 +584,9 @@ where
             return Ok(());
         };
 
+        if self.multipath {
+            watch_paths(&conn, "host");
+        }
         tokio::select! {
             _ = conn.closed() => {}
             result = self.serve_session(&conn) => {
