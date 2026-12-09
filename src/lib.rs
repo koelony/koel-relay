@@ -295,8 +295,22 @@ impl Node {
         H: Fn(EndpointId, Vec<u8>) -> F + Send + Sync + 'static,
         F: Future<Output = Result<Vec<u8>, HandlerError>> + Send,
     {
+        self.serve_with_client_idle_timeout(paired_clients, IDLE_TIMEOUT, handler)
+    }
+
+    /// Serve approved clients with an application-specific idle timeout between requests.
+    pub fn serve_with_client_idle_timeout<H, F>(
+        self,
+        paired_clients: ApprovedClients,
+        idle_timeout: Duration,
+        handler: H,
+    ) -> Host
+    where
+        H: Fn(EndpointId, Vec<u8>) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<Vec<u8>, HandlerError>> + Send,
+    {
         let addr = self.addr();
-        let policy = HostPolicy::new(paired_clients, handler, self.multipath);
+        let policy = HostPolicy::new(paired_clients, handler, self.multipath, idle_timeout);
         let access = policy.access.clone();
         let router = Router::builder(self.endpoint).accept(ALPN, policy).spawn();
         Host {
@@ -322,7 +336,7 @@ impl Node {
             return Err(Error::InvalidTarget);
         }
         let addr = self.addr();
-        let policy = HostPolicy::new(paired_clients, handler, self.multipath);
+        let policy = HostPolicy::new(paired_clients, handler, self.multipath, IDLE_TIMEOUT);
         let access = policy.access.clone();
         let router = Router::builder(self.endpoint)
             .accept(ALPN, policy)
@@ -527,10 +541,11 @@ struct HostPolicy<H> {
     sessions: Semaphore,
     handler: H,
     multipath: bool,
+    idle_timeout: Duration,
 }
 
 impl<H> HostPolicy<H> {
-    fn new(clients: ApprovedClients, handler: H, multipath: bool) -> Self {
+    fn new(clients: ApprovedClients, handler: H, multipath: bool, idle_timeout: Duration) -> Self {
         Self {
             access: Arc::new(HostAccess {
                 clients,
@@ -539,6 +554,7 @@ impl<H> HostPolicy<H> {
             sessions: Semaphore::new(MAX_SESSIONS),
             handler,
             multipath,
+            idle_timeout,
         }
     }
 
@@ -615,9 +631,12 @@ where
         .await
         .map_err(|_| Error::Timeout)??;
         loop {
-            let (_, input) = timeout(IDLE_TIMEOUT, protocol::read(&mut recv, &[Kind::Request]))
-                .await
-                .map_err(|_| Error::Timeout)??;
+            let (_, input) = timeout(
+                self.idle_timeout,
+                protocol::read(&mut recv, &[Kind::Request]),
+            )
+            .await
+            .map_err(|_| Error::Timeout)??;
             let result = timeout(HANDLER_TIMEOUT, (self.handler)(conn.remote_id(), input)).await;
             let (kind, data) = match result {
                 Ok(Ok(data)) if data.len() <= MAX_PAYLOAD_BYTES => (Kind::Result, data),
