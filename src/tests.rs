@@ -468,3 +468,103 @@ async fn unknown_peer_refresh_must_update_the_allowlist_before_dispatch() -> any
     host.shutdown().await?;
     Ok(())
 }
+
+/// Run alone with cargo test --lib transport_samples -- --ignored --nocapture.
+/// Fixed mono PCM16 WAV followed by the corresponding synthetic text task.
+#[tokio::test]
+#[ignore = "local latency samples"]
+async fn transport_samples() -> anyhow::Result<()> {
+    let [host_key, client_key, spare] = std::array::from_fn(|_| SecretKey::generate());
+    let (certs, server_config) = self_signed_tls_certs_and_config();
+    let mut relay = ServerRelayConfig::new((Ipv4Addr::LOCALHOST, 18806));
+    relay.tls = Some(TlsConfig::new(
+        (Ipv4Addr::LOCALHOST, 18802),
+        CertConfig::Manual { server_config },
+    ));
+    relay.access = Arc::new(RelayClients([
+        host_key.public(),
+        client_key.public(),
+        spare.public(),
+    ]));
+    let mut config = ServerConfig::default();
+    config.relay = Some(relay);
+    let fixture = Server::spawn(config).await?;
+    let url = format!("https://{}", fixture.https_addr().unwrap()).parse()?;
+    let mut wav = b"RIFF\x24\x7d\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\0\x7d\0\0".to_vec();
+    for i in 0..16000 {
+        let sample =
+            (6000. * (std::f64::consts::TAU * 440. * i as f64 / 16000.).sin()).round() as i16;
+        wav.extend(sample.to_le_bytes());
+    }
+    assert_eq!(wav.len(), 32044);
+    for (transport, ca, path) in [
+        (loopback_lan(), CaTlsConfig::default(), Path::Direct),
+        (
+            Transport::RelayOnly { url },
+            CaTlsConfig::custom_roots(certs),
+            Path::Relay,
+        ),
+    ] {
+        let bind =
+            |key| Node::bind_with_tls(key, transport.clone(), ca.clone(), NodeOptions::default());
+        let host = bind(host_key.clone()).await?.serve(
+            HashSet::from([client_key.public()]),
+            |_, body| async move {
+                Ok(if body.starts_with(b"RIFF") {
+                    b"fixture".to_vec()
+                } else {
+                    b"done".to_vec()
+                })
+            },
+        );
+        let client = bind(client_key.clone()).await?;
+        for i in 0..36 {
+            let start = std::time::Instant::now();
+            let mut session = client.connect(host.addr().clone()).await?;
+            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+            assert_eq!(session.selected_path(), Some(path));
+            if i >= 6 {
+                println!("sample {path:?}.connect {elapsed}");
+            }
+            for _ in 0..3 {
+                for (task, payload) in [
+                    (
+                        "polish",
+                        br#"{"v":1,"kind":"polish","text":"fixture"}"#.as_slice(),
+                    ),
+                    (
+                        "translate",
+                        br#"{"v":1,"kind":"translate","text":"fixture","target":"en"}"#.as_slice(),
+                    ),
+                ] {
+                    let start = std::time::Instant::now();
+                    assert_eq!(session.request(&wav).await?, b"fixture");
+                    assert_eq!(session.request(payload).await?, b"done");
+                    let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                    if i >= 6 {
+                        println!("sample {path:?}.{task} {elapsed}");
+                    }
+                }
+            }
+            // Drop the established connection; time a fresh authenticated dial and first reply.
+            session
+                .io
+                .as_ref()
+                .unwrap()
+                .conn
+                .close(0u32.into(), b"fixture disconnect");
+            drop(session);
+            let start = std::time::Instant::now();
+            let mut session = client.connect(host.addr().clone()).await?;
+            assert_eq!(session.request(b"probe").await?, b"done");
+            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+            if i >= 6 {
+                println!("sample {path:?}.redial {elapsed}");
+            }
+        }
+        client.close().await;
+        host.shutdown().await?;
+    }
+    fixture.shutdown().await?;
+    Ok(())
+}
