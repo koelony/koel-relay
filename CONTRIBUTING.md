@@ -15,6 +15,9 @@ cargo check --locked --no-default-features --lib
 
 ## Release checks
 
+For branches, tags and how applications pin a commit, see
+[Releasing KoelRelay](docs/releasing.md).
+
 The CLI release workflow runs automatically on pull requests that change
 release inputs. After merging, run **CLI release → Run workflow** on
 `main` for an artifact-only dry run. Review the three platform archives and
