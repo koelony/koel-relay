@@ -1601,12 +1601,14 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "futures-util",
  "iroh",
  "iroh-relay",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

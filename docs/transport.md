@@ -8,7 +8,14 @@ connection timing and traffic sizes.
 | Policy | Configuration | Behavior |
 | --- | --- | --- |
 | Direct LAN | `Transport::Lan { bind }` with a concrete UDP bind address and a known peer IP and port | Direct QUIC. Relay transport, external address lookup and port mapping are disabled. |
+| Relay and UDP | `Node::bind_multipath(secret, url, bind)` | The endpoint can make first contact over the relay and use direct QUIC when available. |
 | Explicit relay only | `Transport::RelayOnly { url }` on both sides | Only the configured HTTPS iroh relay is used. Direct IP sockets and QUIC address discovery are disabled. |
+
+Both peers need UDP enabled for path migration. The multipath API uses the configured
+relay for QUIC address discovery on UDP 7842 and keeps the relay available if direct
+traffic stops working. Give `Node::connect` the host key and relay URL, plus any verified
+direct locators you already have. By default this API logs selected path changes and elapsed
+time via `tracing` without logging locators or endpoint IDs.
 
 ## UDP segmentation offload
 
@@ -72,8 +79,7 @@ gets approval and grants the client ID. Close the lookup listener when the
 offer is withdrawn. Keep active codes and tokens out of logs.
 
 The preview CLI uses manual approvals and explicit locators. Applications own
-discovery and pairing UI. Automatic handover between transport policies is
-future work.
+discovery and pairing UI. The multipath policy can change network paths on the same session.
 
 ## Version 1 wire format
 
