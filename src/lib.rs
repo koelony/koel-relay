@@ -1,4 +1,5 @@
 //! Authenticated, bounded request/result sessions over iroh.
+pub mod gateway;
 mod protocol;
 
 use std::{
@@ -722,6 +723,18 @@ pub enum Path {
     Relay,
 }
 
+fn selected_path(conn: &Connection) -> Option<Path> {
+    let paths = conn.paths();
+    let path = paths.iter().find(|path| path.is_selected())?;
+    if path.is_ip() {
+        Some(Path::Direct)
+    } else if path.is_relay() {
+        Some(Path::Relay)
+    } else {
+        None
+    }
+}
+
 /// An admitted, ordered request/result stream to a pinned host.
 pub struct Session {
     io: Option<SessionIo>,
@@ -748,15 +761,7 @@ impl Session {
     }
 
     pub fn selected_path(&self) -> Option<Path> {
-        let paths = self.io.as_ref()?.conn.paths();
-        let path = paths.iter().find(|path| path.is_selected())?;
-        if path.is_ip() {
-            Some(Path::Direct)
-        } else if path.is_relay() {
-            Some(Path::Relay)
-        } else {
-            None
-        }
+        selected_path(&self.io.as_ref()?.conn)
     }
 
     /// Submit one bounded payload. A timeout, transport failure, or cancellation closes the

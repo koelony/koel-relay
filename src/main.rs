@@ -8,7 +8,10 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use koel_relay::{EndpointAddr, EndpointId, Node, RelayUrl, SecretKey, Transport};
+use koel_relay::{
+    EndpointAddr, EndpointId, Node, RelayUrl, SecretKey, Transport,
+    gateway::{Limits, Service},
+};
 
 #[derive(Parser)]
 #[command(about = "Run a synthetic KoelRelay request between explicitly paired devices")]
@@ -42,6 +45,36 @@ enum Command {
         message: String,
         #[command(flatten)]
         route: Route,
+    },
+    /// Forward streams from devices to a service on this computer. Prints `endpoint <id>` and runs
+    /// until its standard input closes. The service's token comes from KOEL_GATEWAY_TOKEN.
+    Gateway {
+        /// The gateway's identity. Created if needed.
+        #[arg(long)]
+        key_file: PathBuf,
+        #[arg(long)]
+        relay: RelayUrl,
+        /// The service, on a loopback address.
+        #[arg(long)]
+        forward: SocketAddr,
+        /// Never use direct connections, so devices don't see this computer's address.
+        #[arg(long)]
+        relay_only: bool,
+        /// Local UDP socket for direct connections.
+        #[arg(long, default_value = "0.0.0.0:0")]
+        bind: SocketAddr,
+    },
+    /// Open one stream to a gateway and connect it to standard input and output.
+    Stream {
+        /// This device's identity. A temporary one if absent.
+        #[arg(long)]
+        identity: Option<PathBuf>,
+        #[arg(long)]
+        host: EndpointId,
+        #[arg(long)]
+        relay: RelayUrl,
+        #[arg(long)]
+        relay_only: bool,
     },
 }
 
@@ -124,8 +157,80 @@ async fn main() -> Result<()> {
             node.close().await;
             println!("{}", String::from_utf8(result?)?);
         }
+        Command::Gateway {
+            key_file,
+            relay,
+            forward,
+            relay_only,
+            bind,
+        } => {
+            let token = std::env::var("KOEL_GATEWAY_TOKEN").context("set KOEL_GATEWAY_TOKEN")?;
+            let key = load_or_create_identity(&key_file)
+                .with_context(|| format!("open identity {}", key_file.display()))?;
+            let id = key.public();
+            let node = bind_for_streams(key, relay, relay_only, bind).await?;
+            let service = Service {
+                address: forward,
+                token,
+            };
+            let gateway = node.serve_gateway(service, Limits::default())?;
+            println!("endpoint {id}");
+            // Whoever started the gateway holds the other end, so it can't outlive them.
+            let (mut input, mut nowhere) = (tokio::io::stdin(), tokio::io::sink());
+            tokio::select! {
+                _ = tokio::io::copy(&mut input, &mut nowhere) => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            gateway.shutdown().await?;
+            // A read of standard input that is still waiting would keep the process here.
+            std::process::exit(0);
+        }
+        Command::Stream {
+            identity,
+            host,
+            relay,
+            relay_only,
+        } => {
+            let key = match identity {
+                Some(path) => read_identity(&path)?,
+                None => SecretKey::generate(),
+            };
+            let node =
+                bind_for_streams(key, relay.clone(), relay_only, ([0, 0, 0, 0], 0).into()).await?;
+            let connection = node
+                .connect_gateway(EndpointAddr::new(host).with_relay_url(relay))
+                .await?;
+            let (mut send, mut recv) = connection.open().await?;
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut send).await;
+                let _ = send.finish();
+            });
+            let copied = tokio::io::copy(&mut recv, &mut tokio::io::stdout()).await;
+            eprintln!(
+                "path={:?} round_trip={:?}",
+                connection.selected_path(),
+                connection.round_trip()
+            );
+            drop(connection);
+            node.close().await;
+            copied?;
+            std::process::exit(0);
+        }
     }
     Ok(())
+}
+
+async fn bind_for_streams(
+    key: SecretKey,
+    relay: RelayUrl,
+    relay_only: bool,
+    bind: SocketAddr,
+) -> Result<Node, koel_relay::Error> {
+    if relay_only {
+        Node::bind(key, Transport::RelayOnly { url: relay }).await
+    } else {
+        Node::bind_multipath(key, relay, bind).await
+    }
 }
 
 fn load_or_create_identity(path: &Path) -> Result<SecretKey> {

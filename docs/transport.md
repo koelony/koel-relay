@@ -105,6 +105,54 @@ The client allows 10 seconds for connection and admission and 240 seconds for
 a request. If a request times out or is cancelled, the result may be unknown.
 Open a new session and let the caller decide whether to submit again.
 
+## Streams to a local service
+
+`gateway` lets devices open byte streams to one service on the host's computer.
+It fits work that is already streaming, such as live audio, and callers that the
+host can't list in advance because the service checks a ticket of its own.
+
+```sh
+KOEL_GATEWAY_TOKEN="$(openssl rand -hex 32)" koel-relay gateway \
+  --relay https://relay.example.com --key-file gateway.key --forward 127.0.0.1:9000
+```
+
+It prints `endpoint <id>` and runs until its standard input closes, so it can't
+outlive the program that started it. `--relay-only` turns direct connections off,
+which keeps this computer's address from the devices. In Rust, use
+`Node::serve_gateway(service, limits)` and `Node::connect_gateway(peer)`.
+
+Each stream becomes one TCP connection to the service, which has to listen on a
+loopback address:
+
+1. The gateway writes one frame: kind `1`, a 4-byte big-endian length, and
+   `{"token":"…","endpoint":"…"}`. The token shows that the connection comes from
+   the gateway. `endpoint` is the device's authenticated ID.
+2. The device's bytes follow unchanged.
+3. The service answers with one byte that only the gateway sees. `1` accepts the
+   stream. Anything else refuses it, and the gateway closes the device's
+   connection after passing on what the service still sends, for 2 seconds at most.
+4. The rest is copied both ways until either side ends.
+
+The gateway keeps no list of approved devices. **The service must check every
+opening**, and should bind its tickets to `endpoint`, so a copied one is useless.
+The gateway speaks `koel-relay/stream/1` and nothing else, and reaches no address
+except the service's.
+
+| Limit | Default |
+| --- | --- |
+| Connections in total | 32 |
+| Connections for one device | 2. Another one replaces the oldest |
+| Wait before the service has accepted a stream | 10 s |
+| Wait between streams after that | 60 s |
+| Streams at a time on one connection | 1 |
+| One stream | 6 minutes, 16 MiB from the device |
+
+When the gateway is full, a new connection takes the place of the oldest one
+without an accepted stream. If there is none, the new one is turned away. When it is half
+full, direct callers must first prove their address with a QUIC retry. This keeps
+strangers from pushing out devices in use. It doesn't stop someone with enough
+bandwidth from filling the network connection itself.
+
 ## Migration from the POC package name
 
 The original POC revision `bca0cce1b6264c69a7c012924eeb16b15f36bf05` uses Git

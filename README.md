@@ -99,7 +99,8 @@ serve a handler with the allowed client IDs. The client pins the host ID,
 opens a `Session` and calls `request`. The
 [desktop host example](https://github.com/koelony/koel-relay/tree/main/examples)
 shows how to attach a handler. The [transport guide](https://github.com/koelony/koel-relay/blob/main/docs/transport.md)
-covers live admission updates and optional short-code pairing on LAN.
+covers live admission updates, optional short-code pairing on LAN and
+the gateway that streams from devices to a local service.
 The [KoelRelay docs site](https://koelony.com/relay/docs/) has platform guides.
 
 ## What to expect

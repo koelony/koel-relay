@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Adds a gateway that carries byte streams from devices to one service on the
+  host's computer: `koel-relay gateway`, `Node::serve_gateway` and
+  `Node::connect_gateway`. The service decides who may open a stream.
+
 ## 0.1.0
 
 KoelRelay is a Rust library and a small CLI for authenticated requests between
