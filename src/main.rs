@@ -213,8 +213,11 @@ async fn main() -> Result<()> {
             );
             drop(connection);
             node.close().await;
-            copied?;
-            std::process::exit(0);
+            // Returning would wait for a read of standard input that may never end.
+            if let Err(error) = &copied {
+                eprintln!("Error: {error}");
+            }
+            std::process::exit(copied.is_err().into());
         }
     }
     Ok(())
